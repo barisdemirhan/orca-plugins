@@ -2,6 +2,7 @@
 // listens on 127.0.0.1, accepts only loopback Host and Origin headers (DNS rebinding), and wants
 // a bearer token from the OAuth flow on every /mcp call. /setup lets a shell on the same host
 // configure the plugin where no panel can be shown (a windowless `orca serve`).
+import { createHash, randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { HttpAnswer, OAuthServer } from './oauth'
 
@@ -11,13 +12,19 @@ const MAX_OAUTH_BODY = 64 * 1024
 
 export type ToolResult = { text: string; isError?: boolean }
 
+/**
+ * Who is calling a tool: the MCP session (the `Mcp-Session-Id` this server gave at initialize),
+ * or, for a client that sends none, its bearer token. Never the raw token, only a hash.
+ */
+export type ToolCaller = { session: string }
+
 export type McpTool = {
   name: string
   title: string
   description: string
   inputSchema: Record<string, unknown>
   annotations?: Record<string, boolean>
-  call(args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult>
+  call(args: Record<string, unknown>, signal: AbortSignal, caller: ToolCaller): Promise<ToolResult>
 }
 
 type JsonRpcRequest = { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: unknown }
@@ -206,21 +213,35 @@ export class McpHttpServer {
     const controller = new AbortController()
     response.on('close', () => controller.abort())
     const messages = Array.isArray(body) ? body : [body]
+    // A new session at initialize; later calls bring it back in Mcp-Session-Id.
+    const initializing = messages.some((message) => (message as JsonRpcRequest)?.method === 'initialize')
+    const sent = request.headers['mcp-session-id']
+    const session = initializing
+      ? randomBytes(18).toString('base64url')
+      : typeof sent === 'string' && /^[\x21-\x7e]{1,128}$/.test(sent)
+        ? sent
+        : null
+    const caller: ToolCaller = {
+      session: session
+        ? `session:${session}`
+        : `bearer:${createHash('sha256').update(request.headers.authorization ?? '').digest('hex')}`
+    }
     const answers: unknown[] = []
     for (const message of messages) {
-      const answer = await this.dispatch(message as JsonRpcRequest, controller.signal)
+      const answer = await this.dispatch(message as JsonRpcRequest, controller.signal, caller)
       if (answer !== null) {
         answers.push(answer)
       }
     }
+    const headers: Record<string, string> = initializing && session ? { 'mcp-session-id': session } : {}
     if (answers.length === 0) {
-      response.writeHead(202).end()
+      response.writeHead(202, headers).end()
       return
     }
-    send(response, { status: 200, json: Array.isArray(body) ? answers : answers[0] })
+    send(response, { status: 200, json: Array.isArray(body) ? answers : answers[0], headers })
   }
 
-  private async dispatch(message: JsonRpcRequest, signal: AbortSignal): Promise<unknown> {
+  private async dispatch(message: JsonRpcRequest, signal: AbortSignal, caller: ToolCaller): Promise<unknown> {
     if (typeof message !== 'object' || message === null) {
       return rpcError(null, -32600, 'Invalid request')
     }
@@ -235,7 +256,7 @@ export class McpHttpServer {
       : {}) as Record<string, unknown>
     let result: unknown
     try {
-      result = await this.run(message.method, params, signal)
+      result = await this.run(message.method, params, signal, caller)
     } catch (error) {
       if (isNotification) {
         return null
@@ -249,7 +270,8 @@ export class McpHttpServer {
   private async run(
     method: string,
     params: Record<string, unknown>,
-    signal: AbortSignal
+    signal: AbortSignal,
+    caller: ToolCaller
   ): Promise<unknown> {
     switch (method) {
       case 'initialize': {
@@ -287,7 +309,7 @@ export class McpHttpServer {
           ? params.arguments
           : {}) as Record<string, unknown>
         try {
-          const outcome = await tool.call(args, signal)
+          const outcome = await tool.call(args, signal, caller)
           return { content: [{ type: 'text', text: outcome.text }], isError: outcome.isError === true }
         } catch (error) {
           return {

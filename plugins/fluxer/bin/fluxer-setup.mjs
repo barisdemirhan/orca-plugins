@@ -4,11 +4,13 @@
 // prints, logs or passes on the command line the bot token, the webhook address, the signing
 // secret or the setup code. No dependencies: Node 18 or newer.
 import { spawn } from 'node:child_process'
+import { realpathSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { createServer, connect as tcpConnect } from 'node:net'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { extname, join } from 'node:path'
 import readline from 'node:readline'
+import { fileURLToPath } from 'node:url'
 
 const PLUGIN_PORT = 39271
 const MCP_URL = `http://127.0.0.1:${PLUGIN_PORT}/mcp`
@@ -110,6 +112,51 @@ function makeOrca(environment) {
 
 // ---- hidden and plain prompts ----
 
+/**
+ * Reads a secret from a terminal in raw mode. Only the label and the final newline are written:
+ * no typed character, and no redraw of the line on backspace, Ctrl-U, Ctrl-L or a resize.
+ * Backspace deletes a character, Ctrl-U the line, Ctrl-W a word; Ctrl-C stops the command.
+ */
+export function readHidden(input, output, label) {
+  return new Promise((resolve, reject) => {
+    let typed = ''
+    let escape = false
+    output.write(`${label}: `)
+    const finish = (error) => {
+      input.removeListener('data', onData)
+      input.setRawMode(false)
+      input.pause()
+      output.write('\n')
+      if (error) reject(error)
+      else resolve(typed.trim())
+    }
+    const onData = (chunk) => {
+      for (const char of String(chunk)) {
+        if (escape) {
+          // Skip an escape sequence (arrow keys and the like) up to its final letter or tilde.
+          if (/[A-Za-z~]/.test(char)) escape = false
+          continue
+        }
+        if (char === '\r' || char === '\n') return finish()
+        if (char === '\u0003') return finish(new SetupError('Stopped'))
+        if (char === '\u0004') {
+          if (typed === '') return finish()
+          continue
+        }
+        if (char === '\u001b') escape = true
+        else if (char === '\u007f' || char === '\b') typed = Array.from(typed).slice(0, -1).join('')
+        else if (char === '\u0015') typed = ''
+        else if (char === '\u0017') typed = typed.replace(/\S*\s*$/, '')
+        else if (char >= ' ') typed += char
+      }
+    }
+    input.setRawMode(true)
+    input.setEncoding('utf8')
+    input.on('data', onData)
+    input.resume()
+  })
+}
+
 async function ask(label, { hidden = false, env } = {}) {
   if (env && process.env[env]) {
     return process.env[env].trim()
@@ -117,17 +164,13 @@ async function ask(label, { hidden = false, env } = {}) {
   if (!process.stdin.isTTY) {
     throw new SetupError(`${label} is needed${env ? `: set ${env} or run this in a terminal` : '; run this in a terminal'}`)
   }
+  if (hidden) {
+    return readHidden(process.stdin, process.stdout, label)
+  }
   return new Promise((resolve) => {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true })
-    if (hidden) {
-      // Echo only the question, never what is typed.
-      rl._writeToOutput = (text) => {
-        if (text.startsWith(label)) process.stdout.write(text)
-      }
-    }
     rl.question(`${label}: `, (answer) => {
       rl.close()
-      if (hidden) process.stdout.write('\n')
       resolve(answer.trim())
     })
   })
@@ -201,35 +244,27 @@ class Plugin {
     return { status: response.status, json }
   }
 
-  /** A setup code from the plugin log, as only the Orca host's admin can read it. */
+  /** A setup code. The plugin returns it in this reply only and never logs it. */
   async newCode() {
-    const made = await this.post('/setup/code', {})
-    if (made.status !== 200 && made.status !== 429) {
-      throw new SetupError(`The plugin refused a setup code: ${made.json.error ?? `HTTP ${made.status}`}`)
-    }
-    for (let tries = 0; tries < 20; tries += 1) {
-      const logs = await this.orca(['plugin', 'logs', this.key])
-      const lines = (logs?.lines ?? []).map((line) =>
-        typeof line === 'string' ? line : String(line?.message ?? line?.text ?? line?.line ?? '')
-      )
-      const found = lines
-        .map((line) => /Setup code: ([A-Z0-9]{4}-[A-Z0-9]{4})/.exec(line)?.[1])
-        .filter(Boolean)
-        .pop()
-      if (found) {
-        this.code = found
+    for (let tries = 0; tries < 10; tries += 1) {
+      const made = await this.post('/setup/code', {})
+      if (made.status === 200 && typeof made.json.code === 'string') {
+        this.code = made.json.code
         return
       }
-      await sleep(250)
+      if (made.status !== 429) {
+        throw new SetupError(`The plugin refused a setup code: ${made.json.error ?? `HTTP ${made.status}`}`)
+      }
+      // Another code was made a moment ago (one every 5 seconds).
+      await sleep(1000)
     }
-    throw new SetupError('The setup code did not show up in the plugin log (orca plugin logs)')
+    throw new SetupError('The plugin keeps refusing a new setup code; is another fluxer-setup running?')
   }
 
   async call(action, input) {
     if (!this.code) await this.newCode()
     let answer = await this.post('/setup', { code: this.code, action, input })
     if (answer.status === 401) {
-      await sleep(1100)
       await this.newCode()
       answer = await this.post('/setup', { code: this.code, action, input })
     }
@@ -296,11 +331,21 @@ async function findAutomations(orca, bot) {
   return (listed?.automations ?? []).filter((automation) => automation.name === automationName(bot) && automation.bot?.botId === bot.id)
 }
 
+/** The address an own-tool entry points at, in whichever field this Orca puts it. */
+const toolUrl = (entry) => {
+  const url = entry?.url ?? entry?.config?.url ?? entry?.detail
+  return typeof url === 'string' ? url.trim() : null
+}
+
 async function ownTool(orca, bot) {
   const tools = await orca(['bot', 'tools', '--bot', bot.name])
   const entry = (tools?.own ?? []).find((tool) => tool.name === TOOL_NAME) ?? null
   const problem = tools?.problems?.[TOOL_NAME] ?? null
-  return { entry, problem: problem ? String(typeof problem === 'string' ? problem : problem.message ?? 'needs a sign-in') : null }
+  return {
+    entry,
+    ours: entry !== null && toolUrl(entry) === MCP_URL,
+    problem: problem ? String(typeof problem === 'string' ? problem : problem.message ?? 'needs a sign-in') : null
+  }
 }
 
 // ---- install steps ----
@@ -338,7 +383,8 @@ async function stepWebhook(ctx, state) {
   step('Orca automation (webhook.call)')
   let automations = await findAutomations(ctx.orca, ctx.bot)
   if (automations.length === 0) {
-    await ctx.orca(['automations', 'create', '--name', automationName(ctx.bot), '--bot', ctx.bot.name, '--on', 'webhook.call', '--prompt', state.automationPrompt])
+    // Every wake in a new chat: an owner's admin grant must not stay in a chat that later wakes share.
+    await ctx.orca(['automations', 'create', '--name', automationName(ctx.bot), '--bot', ctx.bot.name, '--on', 'webhook.call', '--runs-in', 'new', '--prompt', state.automationPrompt])
     automations = await findAutomations(ctx.orca, ctx.bot)
     done(`created "${automationName(ctx.bot)}"`)
   } else {
@@ -494,15 +540,26 @@ async function stepOwner(ctx, options, { fresh = false } = {}) {
   }
 }
 
+/** Saves the avatar to ~/Downloads under a name no file there has yet; never overwrites one. */
 async function saveAvatar(ctx) {
   const avatar = await ctx.setup.call('identity.avatar')
   if (!avatar?.dataUri) return null
   const comma = avatar.dataUri.indexOf(',')
   const folder = join(homedir(), 'Downloads')
   await mkdir(folder, { recursive: true })
-  const file = join(folder, avatar.fileName)
-  await writeFile(file, Buffer.from(avatar.dataUri.slice(comma + 1), 'base64'))
-  return file
+  const bytes = Buffer.from(avatar.dataUri.slice(comma + 1), 'base64')
+  const extension = extname(avatar.fileName)
+  const base = avatar.fileName.slice(0, avatar.fileName.length - extension.length)
+  for (let copy = 0; copy < 100; copy += 1) {
+    const file = join(folder, copy === 0 ? avatar.fileName : `${base}-${copy + 1}${extension}`)
+    try {
+      await writeFile(file, bytes, { flag: 'wx' })
+      return file
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error
+    }
+  }
+  return null
 }
 
 async function summary(ctx, options) {
@@ -554,9 +611,11 @@ async function reset(ctx, options) {
     removed.push(`automation "${automation.name}"`)
   }
   const tool = await ownTool(ctx.orca, ctx.bot)
-  if (tool.entry) {
+  if (tool.ours) {
     await ctx.orca(['bot', 'tools', 'rm', TOOL_NAME, '--bot', ctx.bot.name])
     removed.push(`${ctx.bot.name}'s "${TOOL_NAME}" tool and its sign-in`)
+  } else if (tool.entry) {
+    warn(`kept ${ctx.bot.name}'s "${TOOL_NAME}" tool: it points at ${toolUrl(tool.entry) ?? 'an unknown address'}, not this plugin (${MCP_URL})`)
   }
   const report = await ctx.setup.call('plugin.reset')
   removed.push(...report.removed.map((item) => `plugin: ${item}`))
@@ -595,7 +654,18 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  process.stderr.write(`fluxer-setup: ${error instanceof SetupError ? error.message : error?.stack ?? error}\n`)
-  process.exitCode = 1
-})
+// Run as a command; tests import this file for readHidden without running it.
+const invoked = (() => {
+  try {
+    return realpathSync(process.argv[1] ?? '') === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return false
+  }
+})()
+
+if (invoked) {
+  main().catch((error) => {
+    process.stderr.write(`fluxer-setup: ${error instanceof SetupError ? error.message : error?.stack ?? error}\n`)
+    process.exitCode = 1
+  })
+}

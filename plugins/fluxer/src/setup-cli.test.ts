@@ -1,7 +1,7 @@
 // End to end: bin/fluxer-setup.mjs against the real worker (fake Fluxer network, fake gateway) and a
 // fake `orca` CLI on PATH. Nothing here reaches a real Orca or a real Fluxer server.
 import { spawn } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, assert, describe, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
@@ -50,11 +50,10 @@ const words = args.filter((arg, i) => !arg.startsWith('--') && !(i > 0 && args[i
 const command = words.slice(0, 3).join(' ')
 if (state.failOn && command.startsWith(state.failOn)) { state.failOn = null; fail('interrupted by the test') }
 if (command === 'plugin list') answer({ plugins: [{ pluginKey: 'barisdemirhan.fluxer', status: 'idle' }] })
-if (command.startsWith('plugin logs')) answer({ lines: JSON.parse(fs.readFileSync(process.env.FAKE_ORCA_LOGS, 'utf8')) })
 if (command === 'bot list') answer({ bots: [{ id: 'h-1', name: 'Hoshi' }, { id: 'o-1', name: 'Orb' }] })
 if (command === 'automations list') answer({ automations: state.automations })
 if (command === 'automations create') {
-  const automation = { id: 'auto-' + (state.automations.length + 1), name: flag('--name'), bot: { botId: 'h-1' }, on: flag('--on'), prompt: flag('--prompt') }
+  const automation = { id: 'auto-' + (state.automations.length + 1), name: flag('--name'), bot: { botId: 'h-1' }, on: flag('--on'), runsIn: flag('--runs-in'), prompt: flag('--prompt') }
   state.automations.push(automation)
   answer(automation)
 }
@@ -62,7 +61,7 @@ if (command.startsWith('automations remove')) { state.automations = state.automa
 if (command === 'bot tools add') { state.tools.push({ name: flag('--name'), url: words[3] }); answer({ ok: true }) }
 if (command.startsWith('bot tools rm')) { state.tools = state.tools.filter((t) => t.name !== words[3]); state.signedIn = false; answer({ ok: true }) }
 if (command === 'bot tools' ) {
-  answer({ own: state.tools.map((t) => ({ name: t.name })), problems: state.tools.length && !state.signedIn ? { fluxer: 'needs a sign-in' } : {} })
+  answer({ own: state.tools.map((t) => ({ name: t.name, detail: t.url })), problems: state.tools.length && !state.signedIn ? { fluxer: 'needs a sign-in' } : {} })
 }
 if (command.startsWith('bot tools connect')) {
   ;(async () => {
@@ -119,9 +118,7 @@ async function world() {
   await writeFile(join(bin, 'orca'), FAKE_ORCA)
   await chmod(join(bin, 'orca'), 0o755)
   const stateFile = join(dir, 'orca-state.json')
-  const logsFile = join(dir, 'plugin-logs.json')
   await writeFile(stateFile, JSON.stringify({ calls: [], automations: [], tools: [], signedIn: false, failOn: null }))
-  await writeFile(logsFile, '[]')
 
   const sockets: FakeSocket[] = []
   const webhookBodies: string[] = []
@@ -178,11 +175,8 @@ async function world() {
   })
   const w = await mountWorker(worker, { host })
   mounted = w
-  // The plugin log, as `orca plugin logs` shows it, and the gateway, which says hello to every new socket.
+  // The gateway, which says hello to every new socket.
   ticker = setInterval(() => {
-    // Written whole and renamed, so the fake `orca` never reads half a file.
-    const next = `${logsFile}.${Math.random()}`
-    void writeFile(next, JSON.stringify(w.logs.map((message) => ({ message })))).then(() => rename(next, logsFile))
     for (const socket of sockets.filter((entry) => !entry.greeted)) {
       socket.greeted = true
       socket.server({ op: 10, d: { heartbeat_interval: 40_000 } })
@@ -200,7 +194,6 @@ async function world() {
           PATH: `${bin}:${process.env.PATH}`,
           HOME: home,
           FAKE_ORCA_STATE: stateFile,
-          FAKE_ORCA_LOGS: logsFile,
           FAKE_ORCA_MCP: base,
           FLUXER_SETUP_POLL_MS: '20',
           ...env
@@ -228,7 +221,7 @@ async function world() {
   const orcaState = async () =>
     JSON.parse(await readFile(stateFile, 'utf8')) as {
       calls: string[][]
-      automations: { name: string; on: string }[]
+      automations: { name: string; on: string; runsIn: string | null }[]
       tools: { name: string; url: string }[]
       signedIn: boolean
       failOn: string | null
@@ -242,22 +235,29 @@ async function world() {
       d: { id: `9${Date.now() % 100000}`, channel_id: '700', guild_id: null, channel_type: 1, author: { id: '7', username: 'baris' }, content: code }
     })
 
-  /** No secret, setup code or webhook address in anything printed, logged, stored or passed to orca. */
+  /**
+   * No secret, setup code or webhook address in anything printed, logged, stored or passed to orca.
+   * Setup codes travel only in /setup/code replies, so any code-shaped text other than an owner
+   * code the command printed on purpose is a leak.
+   */
   async function assertNoLeaks(): Promise<void> {
-    const setupCodes = w.logs.map((line) => /Setup code: (\S+)/.exec(line)?.[1]).filter((code): code is string => Boolean(code))
-    assert.ok(setupCodes.length > 0)
+    const output = outputs.join('\n')
+    const ownerCodes = new Set([...output.matchAll(/Owner code: (\S+)/g)].map((match) => match[1]))
     const sources: Record<string, string> = {
-      'command output': outputs.join('\n'),
-      // The setup code is logged on purpose (only the host's admin reads the plugin log); nothing else may carry it.
-      'plugin log': w.logs.filter((line) => !line.includes('Setup code:')).join('\n'),
+      'command output': output,
+      'plugin log': w.logs.join('\n'),
       'orca arguments': JSON.stringify((await orcaState()).calls),
       'agent prompts': webhookBodies.join('\n')
     }
     for (const [source, text] of Object.entries(sources)) {
-      for (const value of [TOKEN, SECRET, SECRET.slice(6), WEBHOOK, 'e2e-webhook-path', ...setupCodes]) {
+      for (const value of [TOKEN, SECRET, SECRET.slice(6), WEBHOOK, 'e2e-webhook-path']) {
         assert.equal(text.includes(value), false, `${source} carries a secret value (${value.slice(0, 6)}…)`)
       }
+      for (const [code] of text.matchAll(/\b[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}\b/g)) {
+        assert.ok(ownerCodes.has(code), `${source} carries a setup code`)
+      }
     }
+    assert.equal(w.logs.some((line) => /setup code: /i.test(line)), false, 'the plugin log names a setup code')
     // The plugin's settings and its panel hold the webhook address (it is configuration the admin sees);
     // the token and the signing secret live only in the OS keyring.
     const settings = JSON.stringify(w.host.data().storage) + JSON.stringify(w.posts)
@@ -294,6 +294,8 @@ describe('fluxer-setup end to end', () => {
     const orca = await e2e.orcaState()
     assert.equal(orca.automations.length, 1)
     assert.equal(orca.automations[0]!.on, 'webhook.call')
+    // Every wake gets a chat of its own, so an owner's admin grant never carries into a later wake.
+    assert.equal(orca.automations[0]!.runsIn, 'new')
     assert.deepEqual(orca.tools, [{ name: 'fluxer', url: 'http://127.0.0.1:39271/mcp' }])
     assert.equal(orca.signedIn, true)
     const state = await e2e.w.request('state.get')
@@ -346,6 +348,28 @@ describe('fluxer-setup end to end', () => {
     assert.match(reinstall.stdout, /✓ Owner\s+baris/)
     assert.equal((await e2e.orcaState()).automations.length, 1)
     assert.equal((await e2e.orcaState()).signedIn, true)
+    await e2e.assertNoLeaks()
+  })
+
+  test('reset keeps a "fluxer" tool that points somewhere else; the avatar never overwrites a file in Downloads', async () => {
+    const e2e = await world()
+    const downloads = join(e2e.home, 'Downloads')
+    await mkdir(downloads, { recursive: true })
+    await writeFile(join(downloads, 'Hoshi-fluxer-avatar.png'), 'mine')
+    const first = await e2e.setup(['--bot', 'Hoshi', '--server', SERVER, '--no-wait'], SECRETS)
+    assert.equal(first.code, 0, first.stderr)
+    assert.equal(await readFile(join(downloads, 'Hoshi-fluxer-avatar.png'), 'utf8'), 'mine')
+    assert.deepEqual(await readFile(join(downloads, 'Hoshi-fluxer-avatar-2.png')), PNG)
+    assert.ok(first.stdout.includes(join(downloads, 'Hoshi-fluxer-avatar-2.png')))
+
+    // Someone points Hoshi's "fluxer" tool at another server; reset must leave it alone.
+    await e2e.setOrca({ tools: [{ name: 'fluxer', url: 'https://elsewhere.example.test/mcp' }] })
+    const reset = await e2e.setup(['reset', '--bot', 'Hoshi'])
+    assert.equal(reset.code, 0, reset.stderr)
+    assert.deepEqual((await e2e.orcaState()).tools, [{ name: 'fluxer', url: 'https://elsewhere.example.test/mcp' }])
+    assert.equal(reset.stdout.includes('"fluxer" tool and its sign-in'), false)
+    assert.match(reset.stderr + reset.stdout, /kept Hoshi's "fluxer" tool: it points at https:\/\/elsewhere\.example\.test\/mcp/)
+    assert.equal((await e2e.orcaState()).calls.some((call) => call.join(' ').startsWith('bot tools rm')), false)
     await e2e.assertNoLeaks()
   })
 

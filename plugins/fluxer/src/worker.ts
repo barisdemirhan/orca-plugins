@@ -70,7 +70,7 @@ const IDENTITY_MAX_RETRIES = 3
 const OWNER_CLAIM_TTL_MS = 10 * 60 * 1000
 const MAX_OWNER_CLAIM_FAILURES = 5
 /** How long an owner's wake may use the admin tools. */
-const GRANT_TTL_MS = 15 * 60 * 1000
+const GRANT_TTL_MS = 10 * 60 * 1000
 const MAX_GRANTS = 100
 /** The owner code alone in a DM, or after the bot's mention: `ABCD-EFGH` or `ABCDEFGH`. */
 const OWNER_CODE_PATTERN = /^[A-HJ-NP-Z2-9]{4}-?[A-HJ-NP-Z2-9]{4}$/
@@ -214,8 +214,35 @@ function parseOAuthState(raw: unknown): OAuthState {
   }
 }
 
-/** An admin grant, stored by its hash: which owner message it unlocks the admin tools for. */
-type Grant = { messageId: string; authorId: string; expiresAt: number }
+const CODE_LIKE = /[A-HJ-NP-Z2-9]{4}-?[A-HJ-NP-Z2-9]{4}/
+
+/**
+ * True when `text` holds something that may be an owner code: the code itself in any case, or a
+ * code-shaped word with a dash, a digit or in capitals. Plain lower-case words ("strength") are not.
+ */
+export function looksLikeCode(text: string, code: string): boolean {
+  for (const word of text.split(/[^A-Za-z0-9-]+/)) {
+    const upper = word.toUpperCase()
+    if (upper.replace(/-/g, '').includes(code)) {
+      return true
+    }
+    const match = CODE_LIKE.exec(upper)
+    if (!match) {
+      continue
+    }
+    const part = word.slice(match.index, match.index + match[0].length)
+    if (part.includes('-') || /[0-9]/.test(part) || part === match[0]) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * An admin grant, stored by its hash: which owner message it unlocks the admin tools for, and the
+ * MCP session that first used it (null until then).
+ */
+type Grant = { messageId: string; authorId: string; expiresAt: number; session: string | null }
 
 function grantKey(grant: string): string {
   return createHash('sha256').update(grant).digest('hex')
@@ -276,7 +303,7 @@ class FluxerPlugin {
     }
     const adminTools = createAdminTools({
       rest,
-      checkGrant: (grant, eventMessageId) => this.checkGrant(grant, eventMessageId),
+      checkGrant: (grant, eventMessageId, session) => this.checkGrant(grant, eventMessageId, session),
       inviteBase: () => this.endpoints?.invite ?? `${this.endpoints?.webapp ?? this.config.serverUrl}/invite`
     })
     this.tools = [...createTools({
@@ -514,7 +541,8 @@ class FluxerPlugin {
       ignoreBots: this.config.ignoreBots,
       followedThreads: this.followed,
       allowedChannels: new Set(this.config.allowedChannels),
-      dmAllowedUsers: new Set(this.config.dmAllowedUsers)
+      // DMs only from listed people and owners; with neither, no DM wakes the agent.
+      dmAllowedUsers: new Set([...this.config.dmAllowedUsers, ...this.config.ownerUsers])
     })
     if (!wake || !this.recent.add(message.id)) {
       return
@@ -556,8 +584,10 @@ class FluxerPlugin {
   // ---- owner pairing and admin grants ----
 
   /**
-   * While an owner code waits, a DM or a mention that is the code alone pairs its sender as owner.
-   * Such messages, and any DM meanwhile, never reach the agent. True when the message was used here.
+   * While an owner code waits, a DM, or a mention in a channel the bot may answer in, that is the
+   * code alone pairs its sender as owner. A DM or mention that only contains something code-like
+   * ("ABCD-EFGH please", "ABCD-EFGH.") counts as a wrong try. None of these, and no DM meanwhile,
+   * reach the agent. True when the message was used here.
    */
   private async ownerPairing(message: MessageCreateEvent, bot: FluxerUser): Promise<boolean> {
     const claim = this.ownerClaim
@@ -574,17 +604,25 @@ class FluxerPlugin {
       return false
     }
     const isDm = !message.guild_id
-    if (!isDm && !mentionsUser(message, bot.id)) {
-      return false
+    if (!isDm) {
+      if (!mentionsUser(message, bot.id)) {
+        return false
+      }
+      const allowed = this.config.allowedChannels
+      if (allowed.length > 0 && !allowed.includes(message.channel_id)) {
+        // The bot does not answer here, so it does not pair here either; the filter drops it.
+        return false
+      }
     }
-    const typed = stripMention(message.content ?? '', bot.id).toUpperCase()
-    if (!OWNER_CODE_PATTERN.test(typed)) {
+    const text = stripMention(message.content ?? '', bot.id)
+    const exact = OWNER_CODE_PATTERN.test(text.toUpperCase())
+    if (!exact && !looksLikeCode(text, claim.code)) {
       return isDm
     }
     if (!this.recent.add(message.id)) {
       return true
     }
-    if (!safeEqual(typed.replace('-', ''), claim.code)) {
+    if (!exact || !safeEqual(text.toUpperCase().replace('-', ''), claim.code)) {
       claim.failures += 1
       if (claim.failures >= MAX_OWNER_CLAIM_FAILURES) {
         this.ownerClaim = null
@@ -631,11 +669,16 @@ class FluxerPlugin {
       }
     }
     const grant = randomBytes(24).toString('base64url')
-    this.grants.set(grantKey(grant), { messageId: event.message_id, authorId: event.author.id, expiresAt: now + GRANT_TTL_MS })
+    this.grants.set(grantKey(grant), {
+      messageId: event.message_id,
+      authorId: event.author.id,
+      expiresAt: now + GRANT_TTL_MS,
+      session: null
+    })
     return { ...event, admin_grant: grant }
   }
 
-  private checkGrant(grant: string, eventMessageId: string): void {
+  private checkGrant(grant: string, eventMessageId: string, session: string): void {
     if (this.config.ownerUsers.length === 0) {
       throw new Error('Admin tools are off: this Fluxer bot has no owner yet. Pair one with fluxer-setup.')
     }
@@ -646,7 +689,7 @@ class FluxerPlugin {
     }
     if (entry.expiresAt < runtime.clock.now()) {
       this.grants.delete(key)
-      throw new Error('This admin grant has expired (grants last 15 minutes). Ask the owner to send the request again.')
+      throw new Error('This admin grant has expired (grants last 10 minutes). Ask the owner to send the request again.')
     }
     if (entry.messageId !== eventMessageId) {
       throw new Error('This admin grant belongs to another message.')
@@ -654,6 +697,11 @@ class FluxerPlugin {
     if (!this.config.ownerUsers.includes(entry.authorId)) {
       throw new Error('The sender of this message is no longer an owner.')
     }
+    if (entry.session !== null && entry.session !== session) {
+      throw new Error("This admin grant is in use by another agent session. Ask the owner to send the request again.")
+    }
+    // The first use ties the grant to this session, so a later wake cannot reuse it.
+    entry.session = session
   }
 
   private async launchAgent(
@@ -861,9 +909,10 @@ class FluxerPlugin {
     this.identity.state = { ...target, status: 'syncing', error: null }
     this.publish()
     // A manual sync reads each member first and writes the nickname only where Fluxer's differs;
-    // the avatar is only sent when its bytes changed (25 avatar changes per 30 minutes per server).
+    // the avatar is only sent when its bytes changed (25 avatar changes per 30 minutes per server),
+    // and an unverified one at most AVATAR_UNVERIFIED_TRIES times per 30 minutes.
     try {
-      const outcome = await syncGuilds(rest, bot, this.identity.applied, base.guilds, manual)
+      const outcome = await syncGuilds(rest, bot, this.identity.applied, base.guilds, manual, runtime.clock.now())
       this.identity.applied = outcome.applied
       if (outcome.retryAfterMs !== null) {
         this.identityRetries += 1
@@ -1004,7 +1053,7 @@ class FluxerPlugin {
   private actions(): { [Name in SetupAction]: (input: Record<string, unknown>) => Promise<unknown> } {
     return {
       'state.get': async () => this.snapshot(),
-      'config.save': (input) => this.saveConfig(input as Partial<FluxerConfig>),
+      'config.save': (input) => this.saveSetupConfig(input as Partial<FluxerConfig>),
       'token.set': (input) => this.setToken(input.token),
       'token.clear': () => this.clearToken(),
       'webhookSecret.set': (input) => this.setWebhookSecret(input.secret),
@@ -1113,6 +1162,24 @@ class FluxerPlugin {
     return this.snapshot()
   }
 
+  /**
+   * `config.save` over /setup: like the panel's, except that it cannot add anyone to ownerUsers or
+   * dmAllowedUsers. A shell on this host may be an agent a stranger talked into running commands,
+   * so owners join only through the owner code sent from Fluxer. Removing ids is fine.
+   */
+  private async saveSetupConfig(input: Partial<FluxerConfig>): Promise<FluxerState> {
+    for (const key of ['ownerUsers', 'dmAllowedUsers'] as const) {
+      const ids = input[key]
+      if (Array.isArray(ids) && ids.some((id) => !this.config[key].includes(String(id)))) {
+        throw hostCode(
+          'invalid_params',
+          `/setup cannot add to ${key}. An owner pairs by sending the owner code to the bot (fluxer-setup owner); ${key === 'dmAllowedUsers' ? 'owners are allowed to DM, and others are added in the Fluxer panel' : 'removing ids is allowed here'}.`
+        )
+      }
+    }
+    return this.saveConfig(input)
+  }
+
   private async saveConfig(input: Partial<FluxerConfig>): Promise<FluxerState> {
     const previous = this.config
     const next = this.validateConfig({ ...previous, ...input })
@@ -1218,16 +1285,20 @@ class FluxerPlugin {
     return outcome
   }
 
-  /** Makes a setup code and prints it to the plugin log, which only the Orca host's admin reads. */
+  /**
+   * Makes a setup code and returns it in the reply only, to the shell that asked. It is never
+   * logged: an agent that can read the plugin log must not be able to drive /setup with it.
+   */
   private newSetupCode(): HttpAnswer {
     const now = runtime.clock.now()
     if (this.setup && now - this.setup.createdAt < SETUP_CODE_COOLDOWN_MS) {
-      return { status: 429, json: { error: 'A setup code was just made; read it with orca plugin logs' } }
+      return { status: 429, json: { error: 'A setup code was just made; ask again in a few seconds' } }
     }
     const code = randomCode()
-    this.setup = { code, createdAt: now, expiresAt: now + SETUP_TTL_MS, failures: 0 }
-    this.orca.log(`Setup code: ${code.slice(0, 4)}-${code.slice(4)} (valid 10 minutes, for POST /setup)`)
-    return { status: 200, json: { ok: true, hint: 'Read the code with: orca plugin logs <plugin key>' } }
+    const expiresAt = now + SETUP_TTL_MS
+    this.setup = { code, createdAt: now, expiresAt, failures: 0 }
+    this.orca.log('setup: a new setup code was made (valid 10 minutes; it is only in the reply)')
+    return { status: 200, json: { ok: true, code: `${code.slice(0, 4)}-${code.slice(4)}`, expiresAt } }
   }
 
   private async runSetup(body: unknown): Promise<HttpAnswer> {

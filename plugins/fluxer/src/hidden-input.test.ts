@@ -1,0 +1,59 @@
+// fluxer-setup's secret prompt, driven through a fake terminal: no typed character may reach the screen.
+import { PassThrough } from 'node:stream'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { assert, describe, test } from 'orca/testing'
+
+type ReadHidden = (input: NodeJS.ReadableStream, output: NodeJS.WritableStream, label: string) => Promise<string>
+
+async function loadReadHidden(): Promise<ReadHidden> {
+  const script = pathToFileURL(resolve('bin/fluxer-setup.mjs')).href
+  const module = (await import(script)) as { readHidden: ReadHidden }
+  return module.readHidden
+}
+
+/** A terminal: raw-mode input that the test types into, and an output that keeps everything written. */
+function fakeTerminal() {
+  const input = Object.assign(new PassThrough(), { isTTY: true, rawModes: [] as boolean[] })
+  ;(input as unknown as { setRawMode: (on: boolean) => void }).setRawMode = (on: boolean) => {
+    input.rawModes.push(on)
+  }
+  let screen = ''
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 80 })
+  output.on('data', (chunk) => (screen += String(chunk)))
+  return { input, output, screen: () => screen }
+}
+
+const SECRET = 'tok-SECRET-9f8e7d'
+
+describe('hidden secret prompt', () => {
+  test('backspace, Ctrl-U, Ctrl-W, Ctrl-L, arrow keys and a resize never echo the secret; only the label is written', async () => {
+    const readHidden = await loadReadHidden()
+    const terminal = fakeTerminal()
+    const answer = readHidden(terminal.input, terminal.output, 'Bot token')
+    // Wrong text, wiped with Ctrl-U; a word wiped with Ctrl-W; a typo fixed with backspace (DEL and BS).
+    terminal.input.write('wrong-start')
+    terminal.input.write('\u0015')
+    terminal.input.write('junk \u0017')
+    terminal.input.write(`${SECRET}xy\u007f\b`)
+    // Redraw requests and cursor keys: a readline-based prompt would repaint the line here.
+    terminal.input.write('\u000c\u001b[D\u001b[C')
+    terminal.output.emit('resize')
+    terminal.input.write('\r')
+    assert.equal(await answer, SECRET)
+    await new Promise((settle) => setImmediate(settle))
+    assert.equal(terminal.screen(), 'Bot token: \n')
+    assert.deepEqual(terminal.input.rawModes, [true, false])
+  })
+
+  test('Ctrl-C stops the prompt without printing what was typed', async () => {
+    const readHidden = await loadReadHidden()
+    const terminal = fakeTerminal()
+    const answer = readHidden(terminal.input, terminal.output, 'Signing secret')
+    terminal.input.write(`${SECRET}\u0003`)
+    await assert.rejects(answer, /Stopped/)
+    await new Promise((settle) => setImmediate(settle))
+    assert.equal(terminal.screen().includes(SECRET.slice(0, 4)), false)
+    assert.deepEqual(terminal.input.rawModes, [true, false])
+  })
+})

@@ -93,17 +93,19 @@ Yönetim izinlerini vermek istemiyorsanız davet ekranında işaretlerini kaldı
 
 Sahip, botun yönetim araçlarını kullanabilen Fluxer kullanıcısıdır. Sahip yoksa yönetim araçları kapalıdır.
 
-- **Eşleştirme:** `fluxer-setup` (ya da `fluxer-setup owner`) tek kullanımlık bir kod üretir. Kod 10 dakika geçerlidir; 5 hatalı denemede geçersiz olur. Kodu doğru gönderen ilk kişi sahip olur ve DM izin listesine (`dmAllowedUsers`) eklenir. Kod beklenirken DM'ler yalnız eşleştirme için kullanılır ve kod hiçbir zaman ajana giden metne girmez.
-- **Kodu DM ile gönderin.** Bir kanalda bottan bahsederek göndermek de çalışır, ama o kanaldaki herkes kodu görür ve 10 dakika içinde sizden önce kullanabilir.
+- **Eşleştirme:** `fluxer-setup` (ya da `fluxer-setup owner`) tek kullanımlık bir kod üretir. Kod 10 dakika geçerlidir; 5 hatalı denemede geçersiz olur. Kodu doğru gönderen ilk kişi sahip olur ve DM izin listesine (`dmAllowedUsers`) eklenir. Sahip yalnız bu yolla eklenir: kurulum ucu ve `fluxer-setup` sahip ya da DM kullanıcısı ekleyemez, yalnız silebilir.
+- **Kod beklenirken:** Kodu andıran bir parça içeren her DM ve bahsetme (mention) ajana gitmeden yutulur. Mesaj yalnız koddan oluşuyorsa kod olarak denenir; "kod + ek metin", "kod." gibi benzeyen ama tam tutmayan mesajlar yanlış deneme sayılır ve bot ⚠️ tepkisi verir. Kod hiçbir zaman ajana giden metne girmez.
+- **Kodu DM ile gönderin.** DM dışında kod yalnız bottan bahsedilen ve `allowedChannels` içindeki bir kanalda kabul edilir (liste boşsa her kanalda). Orada o kanaldaki herkes kodu görür ve 10 dakika içinde sizden önce kullanabilir; izinli olmayan kanallardaki kod kimseyi eşleştirmez ve ajana da gitmez.
 - **Araçlar:** `fluxer_admin_list` (kanalları ve üyeleri listeler), `fluxer_channel_create`, `fluxer_channel_edit`, `fluxer_role_set`, `fluxer_pin`, `fluxer_message_remove`, `fluxer_invite_create`.
-- **Yetki:** Ajan bu araçları yalnız sahibin gönderdiği bir mesajla uyandığında kullanabilir. O uyandırmayla kısa ömürlü bir `admin_grant` gelir; izin o mesaja ve o yazara bağlıdır. Başka birinin mesajı, başka bir mesajın izni ya da süresi geçmiş bir izin reddedilir.
+- **Yetki:** Ajan bu araçları yalnız sahibin gönderdiği bir mesajla uyandığında kullanabilir. O uyandırmayla bir `admin_grant` gelir; izin o mesaja, o yazara ve onu ilk kullanan MCP oturumuna bağlıdır ve 10 dakika geçerlidir. Aynı oturum o süre içinde birden çok işlem yapabilir ("üç kanal aç" gibi), başka bir oturum, başka birinin mesajı, başka bir mesajın izni ya da süresi geçmiş bir izin reddedilir. `fluxer-setup` otomasyonu her uyandırmayı yeni bir sohbette (`--runs-in new`) başlatır, böylece izin sonraki uyandırmalara taşınmaz.
+- **Sınır:** Yetki, sahibin mesajından sonra ajanın okuduğu içerikteki talimatlara karşı koruma sağlamaz. Sahip "şu kanalı oku ve özetle" dediğinde o kanalda yazan biri ajana yönetim işlemi yaptırmaya çalışabilir; izin süresince ajan bunu sahibin isteği sanabilir. Yönetim isteklerini dar tutun.
 - Fluxer bir işlemi 403 ile reddederse araç hangi iznin eksik olduğunu söyler.
 
 ## Ad ve avatar
 
 Bot, `--bot` ile seçilen Orca botunun adını (`bot.json` içindeki `name`) ve avatarını (`avatar.png`) her Fluxer sunucusunda kendi sunucu profiline uygular.
 
-- Kurulumda, Orca botunun adı ya da avatarı değiştiğinde kendiliğinden ve `fluxer-setup identity` ile çalışır. Hiçbir şey değişmediyse Fluxer'a istek gitmez. Fluxer'ın 30 dakikada 25 avatar değişikliği sınırına uyulur.
+- Kurulumda, Orca botunun adı ya da avatarı değiştiğinde kendiliğinden ve `fluxer-setup identity` ile çalışır. Hiçbir şey değişmediyse Fluxer'a istek gitmez. Fluxer'ın 30 dakikada 25 avatar değişikliği sınırına uyulur: doğrulanamayan ("could not verify") bir avatar kendiliğinden en çok 30 dakikada 3 kez yeniden gönderilir; `fluxer-setup identity` her zaman dener.
 - Bir sunucuda `CHANGE_NICKNAME` izni yoksa ya da Fluxer örneğinde sunucu başına profil kapalıysa özet bunu söyler.
 - Botun genel profili API'yle değiştirilemez; elle: Fluxer → User Settings → Developer → Applications → botunuzun uygulaması → Bot profile.
 
@@ -111,7 +113,7 @@ Bot, `--bot` ile seçilen Orca botunun adını (`bot.json` içindeki `name`) ve 
 
 Bot şu durumlarda Orca botunu uyandırır: bottan bahsedildiğinde, botun mesajına yanıt verildiğinde, botun takip ettiği bir konuya yazıldığında ve DM geldiğinde. Dakikada en çok 30 uyandırma yapılır; aynı mesaj iki kez işlenmez.
 
-- **DM'ler:** `dmAllowedUsers` doluysa yalnız listedeki kullanıcıların DM'leri botu uyandırır. Liste boşsa herkesin DM'i kabul edilir. Sahip eşleşince listeye eklenir.
+- **DM'ler:** Yalnız `dmAllowedUsers` listesindeki kullanıcıların ve sahiplerin DM'leri botu uyandırır. Liste boşsa ve sahip yoksa hiçbir DM ajanı uyandırmaz; DM'ler yalnız eşleştirme kodu için kullanılır. Sahip eşleşince listeye eklenir.
 - **`webhook.call` ve Orca Cloud:** Uyandırma Orca Cloud üzerinden gider. Her isteğin gövdesi (Fluxer mesajı ve yazarı) bulutta 7 gün tutulur. Bunu istemiyorsanız panelden `agent.launch` yolunu seçin; o yol bu bilgisayarda sade bir ajan başlatır, bir Orca botu değil.
 - Ajana yanıtını `fluxer_post` ile `reply_to` vererek aynı konuya yazması söylenir. 👀 iletildiğini, ✅ yanıtlandığını gösterir.
 
@@ -121,7 +123,9 @@ Ajan araçları: `fluxer_find`, `fluxer_read`, `fluxer_post` (konu açma, 4000 k
 
 - Bot token'ı ve imza sırrı yalnız işletim sisteminin anahtar deposunda tutulur (macOS Anahtar Zinciri, Windows DPAPI, Linux Secret Service). Anahtar deposu yoksa eklenti kaydetmeyi reddeder. Ajanlar token'ı hiç görmez.
 - MCP sunucusu ve kurulum ucu yalnız `127.0.0.1:39271` üzerinde dinler; loopback olmayan `Host` ya da `Origin` başlıklı istekleri reddeder. MCP çağrıları OAuth (PKCE) ister; diskte yalnız token karmaları tutulur.
-- Kurulum ucu her istekte bir kurulum kodu ister. Kod HTTP yanıtında dönmez, yalnız eklenti günlüğüne yazılır; `fluxer-setup` onu `orca plugin logs` ile okur ve hiçbir yere yazmaz. Kod 10 dakika geçerlidir, 5 hatalı denemede geçersiz olur.
+- Kurulum ucu her istekte bir kurulum kodu ister. Kod yalnız `POST /setup/code` yanıtında, yani kurulum komutunun terminaline döner; eklenti günlüğüne yazılmaz ve `fluxer-setup` onu hiçbir yere yazmaz. Kod 10 dakika geçerlidir, 5 hatalı denemede geçersiz olur.
+- Kurulum ucu sahip ya da DM kullanıcısı ekleyemez (`config.save` bunu açık bir hatayla reddeder); sahip yalnız Fluxer'dan eşleştirmeyle eklenir. Silme ve sıfırlama kurulum ucunda kalır.
+- Gizli değerleri soran sorular ham modda okunur: yazılan, silinen ya da yeniden çizilen hiçbir karakter ekrana gitmez, yalnız soru etiketi yazılır.
 
 ## Sorun giderme
 
@@ -131,7 +135,9 @@ Ajan araçları: `fluxer_find`, `fluxer_read`, `fluxer_post` (konu açma, 4000 k
 | `The plugin runs on <ad>; … Pass --ssh <host>` | Uzak sunucu için tünel gerekir: `--ssh <sunucu>` ekleyin ya da komutu o sunucuda çalıştırın. |
 | `no OS keyring` | Sunucuda anahtar deposu yok. Linux'ta Secret Service (örneğin `gnome-keyring`) kurun. |
 | `Fluxer did not connect: …` | Token yanlış ya da sunucu adresi hatalı. Komutu yeniden çalıştırın; yeni token'ı ister. `--server` adresini kontrol edin. |
-| `The setup code did not show up in the plugin log` | `orca plugin logs barisdemirhan.fluxer` çalışıyor mu bakın; eklentiyi `orca plugin restart barisdemirhan.fluxer` ile yeniden başlatın. |
+| `The plugin keeps refusing a new setup code` | Başka bir `fluxer-setup` aynı anda çalışıyor olabilir; onu bitirip yeniden deneyin. Sürerse eklentiyi `orca plugin restart barisdemirhan.fluxer` ile yeniden başlatın. |
+| `/setup cannot add to ownerUsers` | Sahip kurulum ucundan eklenemez; `fluxer-setup owner --bot Hoshi` ile kod alıp bota DM'leyin. |
+| `reset` sonrası `kept Hoshi's "fluxer" tool` | O araç bu eklentinin MCP adresini (`http://127.0.0.1:39271/mcp`) göstermiyor; bilerek bırakıldı. Gerekirse `orca bot tools rm fluxer --bot Hoshi` ile elle silin. |
 | `orca bot tools connect …` hata verdi | Komutu yeniden çalıştırın; yalnız oturum adımı tekrarlanır. |
 | Davet bağlantısı yok | Komut uygulama kimliğini (Application ID) sorar: Fluxer → User Settings → Applications → uygulama. `FLUXER_APPLICATION_ID` ile de verilebilir. |
 | Kodun süresi doldu ya da yanlış denemelerle düştü | `fluxer-setup owner --bot Hoshi` ile yeni kod alın. |
@@ -149,7 +155,7 @@ orca plugin test .    # testler: sahte Fluxer, sahte gateway ve PATH'te sahte or
 orca plugin check .   # manifest denetimi ve panel senaryoları
 ```
 
-`src/setup-cli.test.ts`, `fluxer-setup` komutunu uçtan uca dener: ilk kurulum, yarıda kesilip yeniden çalıştırma, sıfırlama ve sıfırlamadan sonra yeniden kurulum. Token, imza sırrı, webhook adresi ve kurulum kodunun hiçbir çıktıya, günlüğe ya da ajana giden metne sızmadığını da doğrular.
+`src/setup-cli.test.ts`, `fluxer-setup` komutunu uçtan uca dener: ilk kurulum, yarıda kesilip yeniden çalıştırma, sıfırlama ve sıfırlamadan sonra yeniden kurulum. Token, imza sırrı, webhook adresi ve kurulum kodunun hiçbir çıktıya, günlüğe ya da ajana giden metne sızmadığını da doğrular. `src/hidden-input.test.ts`, gizli soruyu sahte bir terminalde geri silme, Ctrl-U, Ctrl-W, Ctrl-L ve yeniden boyutlandırmayla dener.
 
 Eklenti `@fluxerjs/core` yerine kendi küçük istemcisini kullanır: Node 22'nin yerleşik `WebSocket` ve `fetch` API'leri gateway ve REST için yetiyor, hız sınırları ve yeniden deneme eklentinin kurallarına göre uygulanıyor. Başka bir projeden kod kopyalanmadı.
 
@@ -157,7 +163,8 @@ Eklenti `@fluxerjs/core` yerine kendi küçük istemcisini kullanır: Node 22'ni
 
 - MCP portu 39271 sabittir; çakışırsa sunucu başlamaz.
 - Orca masaüstü uygulaması uzak sunucudaki eklentinin panelini göstermez ([docs/upstream-issue-draft.md](docs/upstream-issue-draft.md)); kurulum bu yüzden `fluxer-setup` ile yapılır.
-- Kurulum kodu eklenti günlüğüne yazılır; Orca sunucusunun günlüklerini okuyabilen biri onu 10 dakika içinde kullanabilir.
+- Kurulum kodu, eklentinin sunucusunda `127.0.0.1:39271/setup/code` adresine istek atabilen her yerel süreç tarafından alınabilir. Kabuk erişimi olan bir ajan bununla ayarları değiştirebilir ya da sahip eşleştirme kodu üretebilir; sahip olmak için yine de kodun Fluxer'dan gönderilmesi gerekir.
+- Yönetim izni, sahibin mesajından sonra ajanın okuduğu içerikteki talimatlara karşı koruma sağlamaz (bkz. "Sahip ve yönetim araçları").
 - `webhook.call` yolunda mesaj gövdeleri 7 gün Orca Cloud'da kalır.
 - Eklenti tek bir bot token'ı tutar.
 

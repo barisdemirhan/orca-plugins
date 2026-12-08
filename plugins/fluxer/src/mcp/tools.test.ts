@@ -88,7 +88,7 @@ function harness() {
   }
   const tools = createTools(context)
   const tool = (name: string) => tools.find((entry) => entry.name === name)!
-  const run = (name: string, args: Record<string, unknown>) => tool(name).call(args, new AbortController().signal)
+  const run = (name: string, args: Record<string, unknown>) => tool(name).call(args, new AbortController().signal, { session: 'test' })
   return { run, requests, posted }
 }
 

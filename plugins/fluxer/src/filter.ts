@@ -12,7 +12,7 @@ export type FilterConfig = {
   followedThreads: ReadonlySet<string>
   /** When non-empty, only these channel or thread ids may wake the bot; DMs always may. */
   allowedChannels: ReadonlySet<string>
-  /** When non-empty, only DMs from these user ids wake the bot. */
+  /** Only DMs from these user ids wake the bot; an empty set means no DM does. */
   dmAllowedUsers: ReadonlySet<string>
 }
 
@@ -46,7 +46,7 @@ export function classifyMessage(message: MessageCreateEvent, config: FilterConfi
     if (!config.respondToDMs) {
       return null
     }
-    if (config.dmAllowedUsers.size > 0 && !config.dmAllowedUsers.has(author.id)) {
+    if (!config.dmAllowedUsers.has(author.id)) {
       return null
     }
     return { kind: 'dm', message, text }

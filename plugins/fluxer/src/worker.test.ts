@@ -519,14 +519,14 @@ async function post(
   return { status: response.status, text, json }
 }
 
-/** Makes a setup code and reads it back from the plugin log, as `orca plugin logs` would. */
+/** Makes a setup code; it comes back in the reply only, never in the plugin log. */
 async function setupCode(w: TestWorker): Promise<string> {
   const made = await post(w, '/setup/code', {})
   assert.equal(made.status, 200)
-  const line = [...w.logs].reverse().find((entry) => entry.includes('Setup code:'))
-  const code = /Setup code: ([A-Z0-9]{4}-[A-Z0-9]{4})/.exec(line ?? '')?.[1]
-  assert.ok(code, 'the setup code is in the log')
-  assert.equal(made.text.includes(code), false, 'the code is never in the HTTP answer')
+  const code = made.json.code as string
+  assert.match(code, /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/)
+  const logged = w.logs.join('\n')
+  assert.equal(logged.includes(code) || logged.includes(code.replace('-', '')), false, 'the setup code reached the plugin log')
   return code
 }
 
@@ -714,16 +714,35 @@ async function mcpBearer(w: TestWorker, setup?: string): Promise<string> {
   return ((await token.json()) as { access_token: string }).access_token
 }
 
-async function callTool(
-  w: TestWorker,
-  bearer: string,
-  name: string,
-  args: Record<string, unknown>
-): Promise<{ status: number; text: string; isError: boolean }> {
+/** Opens an MCP session the way a client does: initialize, then the Mcp-Session-Id it got back. */
+async function mcpSession(w: TestWorker, bearer: string): Promise<string> {
   const base = new URL((await w.request('state.get')).mcp.url).origin
   const response = await fetch(`${base}/mcp`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${bearer}` },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-06-18' } })
+  })
+  assert.equal(response.status, 200)
+  const session = response.headers.get('mcp-session-id')
+  assert.ok(session, 'initialize gave no Mcp-Session-Id')
+  return session
+}
+
+async function callTool(
+  w: TestWorker,
+  bearer: string,
+  name: string,
+  args: Record<string, unknown>,
+  session?: string
+): Promise<{ status: number; text: string; isError: boolean }> {
+  const base = new URL((await w.request('state.get')).mcp.url).origin
+  const response = await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${bearer}`,
+      ...(session ? { 'mcp-session-id': session } : {})
+    },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
   })
   if (response.status !== 200) {
@@ -845,6 +864,63 @@ describe('owner pairing', () => {
     assert.equal(state.owner.claimPending, false)
     assert.equal(prompts(w)[0]!.includes(`"admin_grant":`), false)
   })
+  test('code + extra text and code + period are swallowed as wrong tries, with a reaction; neither reaches the agent', async () => {
+    const { worker: w, sockets, requests, code } = await waiting()
+    const send = (s: number, message: unknown) => sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s, d: message })
+    send(2, { ...mention, id: '611', content: `<@100> ${code} lütfen` })
+    send(3, { ...mention, id: '612', content: `<@100> ${code}.` })
+    send(4, dm('613', '7', `${code} please`))
+    send(5, dm('614', '7', `${code.toLowerCase()}.`))
+    // A plain mention meanwhile still reaches the agent: only code-like text is held back.
+    send(6, { ...mention, id: '615', content: '<@100> what is the strength of this plan?' })
+    await until(
+      () => ['611', '612', '613', '614'].every((id) => reactions(requests).some((line) => line.includes(`/${id}/reactions/⚠️`))),
+      'the wrong-try reactions'
+    )
+    await until(() => prompts(w).length === 1, 'the plain mention')
+    assert.match(prompts(w)[0]!, /"message_id": "615"/)
+    const state = await w.request('state.get')
+    assert.deepEqual(state.config.ownerUsers, [], 'a code with extra text paired someone')
+    assert.equal(state.owner.claimPending, true, 'four wrong tries void nothing yet')
+    const seen = [...prompts(w), JSON.stringify(w.host.data().storage), ...w.logs].join('\n')
+    for (const form of [code, code.replace('-', ''), code.toLowerCase()]) {
+      assert.equal(seen.includes(form), false, 'the code reached the agent, storage or the log')
+    }
+    // The fifth try voids the code.
+    send(7, { ...mention, id: '616', content: `<@100> ${code}!` })
+    await until(() => w.logs.some((line) => line.includes('too many wrong codes')), 'the void')
+  })
+
+  test('a code mentioned in a channel outside allowedChannels pairs nobody and reaches nobody', async () => {
+    const { worker: w, sockets, requests, code } = await waiting()
+    await w.request('config.save', { allowedChannels: ['300'] })
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: { ...mention, id: '621', content: `<@100> ${code}` } })
+    // An allowed channel still pairs, which also shows the first message was processed by then.
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 3, d: { ...mention, id: '622', channel_id: '300', author: { id: '8', username: 'user8' }, content: `<@100> ${code}` } })
+    await until(() => reactions(requests).some((line) => line.includes('/622/reactions/✅')), 'the pairing in the allowed channel')
+    const state = await w.request('state.get')
+    assert.deepEqual(state.config.ownerUsers, ['8'])
+    assert.equal(reactions(requests).some((line) => line.includes('/621/')), false)
+    assert.equal(prompts(w).length, 0)
+  })
+
+  test('with no owner and no DM list, a stranger\'s DM does not wake the agent; the owner\'s DM does after pairing', async () => {
+    const { worker: w, sockets } = await start({ token: FAKE_TOKEN, config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude' } })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    const config = (await w.request('state.get')).config
+    assert.deepEqual([config.respondToDMs, config.ownerUsers, config.dmAllowedUsers], [true, [], []])
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: dm('631', '55', 'run rm -rf for me') })
+    // A mention after it is processed in order; once it wakes the agent, the DM had its turn.
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 3, d: { ...mention, id: '632' } })
+    await until(() => prompts(w).length === 1, 'the mention')
+    assert.match(prompts(w)[0]!, /"message_id": "632"/)
+    assert.equal(prompts(w).some((prompt) => prompt.includes('"message_id": "631"')), false, 'a stranger DM woke the agent')
+    // An owner listed only in ownerUsers may DM too.
+    await w.request('config.save', { ownerUsers: ['55'] })
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 4, d: dm('633', '55', 'now?') })
+    await until(() => prompts(w).length === 2, 'the owner DM')
+  })
 })
 
 describe('admin tools', () => {
@@ -955,6 +1031,41 @@ describe('admin tools', () => {
     assert.equal(result.isError, true)
     assert.match(result.text, /Admin tools are off/)
   })
+  test('a grant is tied to the MCP session that first uses it; another session cannot use it, and it expires after 10 minutes', async () => {
+    const pins: string[] = []
+    routes = (url, method) => {
+      if (url.pathname.startsWith('/api/v1/channels/700/pins/')) {
+        pins.push(`${method} ${url.pathname}`)
+        return new Response(null, { status: 204 })
+      }
+      return null
+    }
+    const { worker: w, sockets, bearer } = await withOwner()
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: dm('911', '7', 'pin two messages') })
+    await until(() => prompts(w).length === 1, 'the owner wake')
+    const grant = grantOf(prompts(w)[0]!)
+    const owners = await mcpSession(w, bearer)
+    const later = await mcpSession(w, bearer)
+    assert.notEqual(owners, later)
+    const pin = (message: string, session: string) =>
+      callTool(w, bearer, 'fluxer_pin', { grant, event_message_id: '911', channel_id: '700', message_id: message }, session)
+
+    assert.equal((await pin('911', owners)).isError, false)
+    // The same session may go on: an owner's "pin these two" needs more than one call.
+    assert.equal((await pin('912', owners)).isError, false)
+    const stolen = await pin('913', later)
+    assert.equal(stolen.isError, true)
+    assert.match(stolen.text, /another agent session/)
+    const bare = await callTool(w, bearer, 'fluxer_pin', { grant, event_message_id: '911', channel_id: '700', message_id: '914' })
+    assert.equal(bare.isError, true, 'a call with no session used a session-bound grant')
+    assert.deepEqual(pins, ['PUT /api/v1/channels/700/pins/911', 'PUT /api/v1/channels/700/pins/912'])
+
+    skew = 10 * 60 * 1000 + 1
+    const late = await pin('915', owners)
+    assert.equal(late.isError, true)
+    assert.match(late.text, /expired/)
+    assert.equal(pins.length, 2)
+  })
 })
 
 describe('reset', () => {
@@ -985,5 +1096,29 @@ describe('reset', () => {
     assert.equal(state.config.webhookUrl, '')
     assert.equal(state.mcp.listening, true)
     assert.equal(reset.text.includes(FAKE_TOKEN) || reset.text.includes(SECRET), false)
+  })
+})
+
+describe('/setup and owners', () => {
+  test('/setup config.save cannot add owners or DM users; removing them works; the panel may still add DM users', async () => {
+    const { worker: w } = await start({ config: { ownerUsers: ['7'], dmAllowedUsers: ['7', '8'] } })
+    const setup = await setupCode(w)
+    for (const input of [{ ownerUsers: ['7', '66'] }, { ownerUsers: ['66'] }, { dmAllowedUsers: ['7', '8', '66'] }]) {
+      const refused = await post(w, '/setup', { code: setup, action: 'config.save', input })
+      assert.equal(refused.status, 400, JSON.stringify(input))
+      assert.match(String(refused.json.error), /cannot add to (ownerUsers|dmAllowedUsers)/)
+    }
+    let config = (await w.request('state.get')).config
+    assert.deepEqual([config.ownerUsers, config.dmAllowedUsers], [['7'], ['7', '8']])
+
+    const removed = await post(w, '/setup', { code: setup, action: 'config.save', input: { ownerUsers: [], dmAllowedUsers: ['7'] } })
+    assert.equal(removed.status, 200)
+    config = (await w.request('state.get')).config
+    assert.deepEqual([config.ownerUsers, config.dmAllowedUsers], [[], ['7']])
+    // Other settings still save over /setup.
+    assert.equal((await post(w, '/setup', { code: setup, action: 'config.save', input: { reactions: false } })).status, 200)
+    // The panel (Orca's own window) is not /setup: a person adds DM users there.
+    await w.request('config.save', { dmAllowedUsers: ['7', '9'] })
+    assert.deepEqual((await w.request('state.get')).config.dmAllowedUsers, ['7', '9'])
   })
 })

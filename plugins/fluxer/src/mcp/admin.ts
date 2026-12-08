@@ -1,13 +1,17 @@
 // Server admin tools. They work only for a wake an owner triggered: the plugin hands the agent a
-// short-lived grant bound to that message and its author, and every call must bring it back.
+// short-lived grant bound to that message and its author, and every call must bring it back. The
+// first call that uses a grant ties it to that MCP session; other sessions cannot use it.
 import { FluxerHttpError, type FluxerRest } from '../fluxer/rest'
 import type { PermissionName } from '../permissions'
 import type { McpTool, ToolResult } from './server'
 
 export type AdminContext = {
   rest(): FluxerRest
-  /** Throws a readable error unless `grant` was issued for `eventMessageId` and is still valid. */
-  checkGrant(grant: string, eventMessageId: string): void
+  /**
+   * Throws a readable error unless `grant` was issued for `eventMessageId`, is still valid, and is
+   * unused or was first used by the same MCP session (`session`).
+   */
+  checkGrant(grant: string, eventMessageId: string, session: string): void
   /** Where invite codes open, such as `https://fluxer.example/invite` (discovery's `invite`). */
   inviteBase(): string
 }
@@ -83,10 +87,10 @@ function guarded(context: AdminContext, tool: AdminTool): McpTool {
       properties: { ...GRANT_PROPERTIES, ...tool.properties }
     },
     annotations: tool.annotations,
-    async call(args) {
+    async call(args, _signal, caller) {
       const grant = typeof args.grant === 'string' ? args.grant : ''
       const eventMessageId = typeof args.event_message_id === 'string' ? args.event_message_id : ''
-      context.checkGrant(grant, eventMessageId)
+      context.checkGrant(grant, eventMessageId, caller.session)
       return tool.run(args)
     }
   }
