@@ -1,0 +1,51 @@
+{
+  "manifestVersion": 2,
+  "id": "fluxer",
+  "name": "Fluxer",
+  "version": "0.1.0",
+  "description": "Connects a Fluxer bot to Orca: agents read, post and react through MCP tools, and mentions, DMs and replies wake an agent.",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "fluxer",
+        "title": "Fluxer",
+        "icon": "plug",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "status",
+        "text": "Fluxer",
+        "icon": "plug",
+        "tooltip": "Fluxer"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "fluxer",
+        "url": "http://127.0.0.1:39271/mcp"
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "secrets:own" },
+    { "kind": "agent:launch" },
+    { "kind": "agent:read" },
+    { "kind": "workspace:read" },
+    { "kind": "notifications:show" }
+  ]
+}

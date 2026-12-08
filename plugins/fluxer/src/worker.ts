@@ -1,0 +1,874 @@
+// The plugin's worker: keeps the Fluxer gateway connection, wakes an agent for mentions, DMs,
+// replies and followed threads, and serves the Fluxer MCP tools on 127.0.0.1.
+import { randomInt } from 'node:crypto'
+import { readFile, realpath, stat } from 'node:fs/promises'
+import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
+import { classifyMessage, RecentIds } from './filter'
+import { FluxerGateway, realTimers, type GatewayState, type SocketFactory, type SocketLike, type Timers } from './fluxer/gateway'
+import {
+  DEFAULT_SERVER_URL,
+  discoverInstance,
+  normalizeServerUrl,
+  type FetchLike,
+  type InstanceEndpoints
+} from './fluxer/instance'
+import { realClock, SlidingWindow, type Clock } from './fluxer/rate-limit'
+import { FluxerHttpError, FluxerRest } from './fluxer/rest'
+import { isThreadChannel, type FluxerChannel, type FluxerUser, type MessageCreateEvent } from './fluxer/types'
+import { emptyOAuthState, OAuthServer, safeEqual, type OAuthState } from './mcp/oauth'
+import { McpHttpServer } from './mcp/server'
+import { createTools, isAllowedUploadPath, MAX_FILE_BYTES } from './mcp/tools'
+import type {
+  ConnectionState,
+  FluxerConfig,
+  FluxerState,
+  LastWake,
+  WorkspaceChoice
+} from './protocol'
+import {
+  agentPrompt,
+  deliverWebhook,
+  isValidWebhookUrl,
+  REPLY_INSTRUCTIONS,
+  wakeEvent,
+  type WakeEvent
+} from './triggers'
+
+/** The manifest's `contributes.mcpServers` URL names this port; change both together. */
+export const MCP_PORT = 39271
+const VERSION = '0.1.0'
+const OFFICIAL_ENDPOINTS: InstanceEndpoints = {
+  api: 'https://fluxer.com/api',
+  gateway: 'wss://gateway.fluxer.com'
+}
+const WAKES_PER_MINUTE = 30
+const INBOX_SIZE = 50
+const MAX_PENDING = 200
+const PENDING_TTL_MS = 6 * 60 * 60 * 1000
+const MAX_FOLLOWED = 200
+const MAX_CHANNEL_TYPES = 5000
+const PAIRING_TTL_MS = 10 * 60 * 1000
+const PAIRING_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+const RETRY_MS = 30_000
+const EYES = '👀'
+const DONE = '✅'
+const FAILED = '⚠️'
+
+const KEY = {
+  config: 'config',
+  oauth: 'oauth',
+  followed: 'followedThreads',
+  token: 'botToken',
+  webhookSecret: 'webhookSecret'
+} as const
+
+export const DEFAULT_CONFIG: FluxerConfig = {
+  serverUrl: DEFAULT_SERVER_URL,
+  trigger: 'webhook',
+  webhookUrl: '',
+  workspaceId: '',
+  agent: 'claude',
+  extraInstructions: '',
+  respondToDMs: true,
+  ignoreBots: true,
+  allowedChannels: [],
+  reactions: true
+}
+
+export type Runtime = {
+  fetch: FetchLike
+  createSocket: SocketFactory
+  port: number
+  timers: Timers
+  clock: Clock
+  random: () => number
+  readUpload: (path: string) => Promise<Uint8Array>
+}
+
+async function readUpload(path: string): Promise<Uint8Array> {
+  const real = await realpath(path)
+  if (!isAllowedUploadPath(real)) {
+    throw new Error(`Refusing ${path}: it resolves into a hidden folder`)
+  }
+  const info = await stat(real)
+  if (!info.isFile() || info.size > MAX_FILE_BYTES) {
+    throw new Error(`${path} is not a file of at most 10 MB`)
+  }
+  return readFile(real)
+}
+
+function defaultRuntime(): Runtime {
+  return {
+    fetch: (input, init) => fetch(input, init),
+    createSocket: (url) => {
+      const WebSocketCtor = (globalThis as { WebSocket?: new (url: string) => unknown }).WebSocket
+      if (!WebSocketCtor) {
+        throw new Error('This Orca has no WebSocket in plugin workers (needs Node 22 or later)')
+      }
+      return new WebSocketCtor(url) as SocketLike
+    },
+    port: MCP_PORT,
+    timers: realTimers,
+    clock: realClock,
+    random: Math.random,
+    readUpload
+  }
+}
+
+let runtime = defaultRuntime()
+
+/** Tests swap the network, timers and port; `undefined` restores the defaults. */
+export function configureRuntime(overrides?: Partial<Runtime>): void {
+  runtime = { ...defaultRuntime(), ...overrides }
+}
+
+function hostCode(code: string, message: string): Error {
+  return Object.assign(new Error(message), { code })
+}
+
+export function sanitizeConfig(raw: unknown): FluxerConfig {
+  const input = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>
+  const text = (key: keyof FluxerConfig, max: number): string =>
+    typeof input[key] === 'string' ? (input[key] as string).slice(0, max) : (DEFAULT_CONFIG[key] as string)
+  const flag = (key: keyof FluxerConfig): boolean =>
+    typeof input[key] === 'boolean' ? (input[key] as boolean) : (DEFAULT_CONFIG[key] as boolean)
+  return {
+    serverUrl: normalizeServerUrl(text('serverUrl', 500)) ?? DEFAULT_SERVER_URL,
+    trigger: input.trigger === 'agent' ? 'agent' : 'webhook',
+    webhookUrl: text('webhookUrl', 2000),
+    workspaceId: text('workspaceId', 500),
+    agent: text('agent', 64) || DEFAULT_CONFIG.agent,
+    extraInstructions: text('extraInstructions', 4000),
+    respondToDMs: flag('respondToDMs'),
+    ignoreBots: flag('ignoreBots'),
+    allowedChannels: Array.isArray(input.allowedChannels)
+      ? input.allowedChannels.filter((id): id is string => typeof id === 'string' && /^[0-9]{1,20}$/.test(id)).slice(0, 100)
+      : [],
+    reactions: flag('reactions')
+  }
+}
+
+function parseOAuthState(raw: unknown): OAuthState {
+  if (typeof raw !== 'object' || raw === null) {
+    return emptyOAuthState()
+  }
+  const state = raw as Partial<OAuthState>
+  return {
+    clients: typeof state.clients === 'object' && state.clients !== null ? state.clients : {},
+    tokens: typeof state.tokens === 'object' && state.tokens !== null ? state.tokens : {}
+  }
+}
+
+type Pending = {
+  messageId: string
+  channelId: string
+  /** The thread the message was in, or the DM channel: a post there without reply_to answers it. */
+  conversationId: string | null
+  terminalId: string | null
+  createdAt: number
+}
+
+class FluxerPlugin {
+  private config: FluxerConfig = DEFAULT_CONFIG
+  private token: string | null = null
+  private webhookSecret: string | null = null
+  private protection: FluxerState['secretsProtection'] = 'unknown'
+  private gateway: FluxerGateway | null = null
+  private rest: FluxerRest | null = null
+  private botUser: FluxerUser | null = null
+  private connection: { state: ConnectionState; detail: string | null } = { state: 'no-token', detail: null }
+  private generation = 0
+  private retryTimer: unknown = null
+  private mcp: McpHttpServer | null = null
+  private mcpError: string | null = null
+  private oauthState: OAuthState | null = null
+  private pairing: { code: string; expiresAt: number } | null = null
+  private readonly recent = new RecentIds()
+  private readonly wakeWindow = new SlidingWindow(WAKES_PER_MINUTE, 60_000)
+  private inbox: WakeEvent[] = []
+  private readonly pending = new Map<string, Pending>()
+  private followed = new Set<string>()
+  private readonly channelTypes = new Map<string, number>()
+  private lastWake: LastWake | null = null
+  private lastStatusKey = ''
+  private stopped = false
+  private readonly tools
+
+  constructor(private readonly orca: OrcaWorkerApi) {
+    this.tools = createTools({
+      rest: () => {
+        if (!this.rest || !this.botUser) {
+          throw new Error('The Fluxer plugin is not connected. Set the bot token in the Fluxer panel.')
+        }
+        return this.rest
+      },
+      botUserId: () => this.botUser?.id ?? null,
+      inbox: () => this.inbox,
+      posted: (channelId, replyTo) => this.onPosted(channelId, replyTo),
+      followThread: (threadId) => this.follow(threadId),
+      leftThread: (threadId) => this.unfollow(threadId),
+      isThread: (channelId) => isThreadChannel(this.channelTypes.get(channelId)),
+      readFile: (path) => runtime.readUpload(path)
+    })
+  }
+
+  async start(): Promise<void> {
+    this.registerHandlers()
+    this.orca.events.on('agent.status.changed', (payload) => this.onAgentStatus(payload))
+    this.config = sanitizeConfig(await this.orca.storage.get(KEY.config))
+    const followed = await this.orca.storage.get(KEY.followed)
+    this.followed = new Set(Array.isArray(followed) ? followed.filter((id): id is string => typeof id === 'string') : [])
+    this.protection = await this.readProtection()
+    this.token = await this.safeSecret(KEY.token)
+    this.webhookSecret = await this.safeSecret(KEY.webhookSecret)
+    if (this.token) {
+      void this.connect()
+    } else {
+      this.publish()
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true
+    this.disconnect()
+    await this.mcp?.stop()
+    this.mcp = null
+  }
+
+  // ---- connection ----
+
+  private async connect(): Promise<void> {
+    const generation = ++this.generation
+    this.disconnect(false)
+    if (!this.token) {
+      this.setConnection('no-token', null)
+      return
+    }
+    const token = this.token
+    this.setConnection('discovering', null)
+    await this.ensureMcp()
+    try {
+      const endpoints = await this.discover()
+      const rest = new FluxerRest({ api: endpoints.api, token, fetch: runtime.fetch, clock: runtime.clock })
+      const user = await rest.getCurrentUser()
+      if (generation !== this.generation || this.stopped) {
+        return
+      }
+      this.rest = rest
+      this.botUser = user
+      this.gateway = new FluxerGateway({
+        url: endpoints.gateway,
+        token,
+        createSocket: runtime.createSocket,
+        timers: runtime.timers,
+        random: runtime.random,
+        onDispatch: (event, data) => this.onDispatch(event, data),
+        onState: (state, detail) => this.onGatewayState(state, detail)
+      })
+      this.gateway.start()
+    } catch (error) {
+      if (generation !== this.generation || this.stopped) {
+        return
+      }
+      if (error instanceof FluxerHttpError && error.status === 401) {
+        this.setConnection('failed', 'Fluxer rejected the bot token. Paste a new one in the Fluxer panel.')
+        void this.notify('Fluxer bot token rejected', 'Open the Fluxer panel in Orca and paste a new bot token.')
+        return
+      }
+      this.setConnection('failed', `${describe(error)}; retrying in 30 s`)
+      this.retryTimer = runtime.timers.setTimeout(() => {
+        this.retryTimer = null
+        if (generation === this.generation) {
+          void this.connect()
+        }
+      }, RETRY_MS)
+    }
+  }
+
+  private disconnect(bumpGeneration = true): void {
+    if (bumpGeneration) {
+      this.generation += 1
+    }
+    if (this.retryTimer !== null) {
+      runtime.timers.clearTimeout(this.retryTimer)
+      this.retryTimer = null
+    }
+    const gateway = this.gateway
+    this.gateway = null
+    gateway?.stop()
+    this.rest = null
+    this.botUser = null
+  }
+
+  private async discover(): Promise<InstanceEndpoints> {
+    try {
+      return await discoverInstance(this.config.serverUrl, runtime.fetch)
+    } catch (error) {
+      if (this.config.serverUrl === DEFAULT_SERVER_URL) {
+        return OFFICIAL_ENDPOINTS
+      }
+      throw new Error(`Could not read ${this.config.serverUrl}/.well-known/fluxer: ${describe(error)}`)
+    }
+  }
+
+  private onGatewayState(state: GatewayState, detail?: string): void {
+    if (state === 'failed') {
+      const message =
+        detail?.includes('4004') === true
+          ? 'Fluxer rejected the bot token. Paste a new one in the Fluxer panel.'
+          : `Gateway closed for good (${detail ?? 'unknown'})`
+      this.setConnection('failed', message)
+      return
+    }
+    this.setConnection(state, state === 'ready' ? null : (detail ?? null))
+  }
+
+  private setConnection(state: ConnectionState, detail: string | null): void {
+    this.connection = { state, detail }
+    this.publish()
+  }
+
+  // ---- gateway events ----
+
+  private onDispatch(event: string, data: unknown): void {
+    const record = data as Record<string, unknown> | null
+    switch (event) {
+      case 'READY': {
+        const user = (record?.user ?? null) as FluxerUser | null
+        if (user?.id) {
+          this.botUser = user
+        }
+        this.rememberChannels(record?.private_channels)
+        this.publish()
+        return
+      }
+      case 'GUILD_CREATE':
+        this.rememberChannels(record?.channels)
+        this.rememberChannels(record?.threads)
+        return
+      case 'THREAD_LIST_SYNC':
+        this.rememberChannels(record?.threads)
+        return
+      case 'CHANNEL_CREATE':
+      case 'CHANNEL_UPDATE':
+      case 'THREAD_CREATE':
+      case 'THREAD_UPDATE':
+        this.rememberChannels([data])
+        return
+      case 'CHANNEL_DELETE':
+      case 'THREAD_DELETE': {
+        const id = typeof record?.id === 'string' ? record.id : null
+        if (id) {
+          this.channelTypes.delete(id)
+          this.unfollow(id)
+        }
+        return
+      }
+      case 'MESSAGE_CREATE':
+        void this.onMessage(data as MessageCreateEvent).catch((error: unknown) =>
+          this.orca.log(`message: ${describe(error)}`)
+        )
+        return
+      default:
+        return
+    }
+  }
+
+  private rememberChannels(raw: unknown): void {
+    if (!Array.isArray(raw)) {
+      return
+    }
+    for (const entry of raw as Partial<FluxerChannel>[]) {
+      if (typeof entry?.id === 'string' && typeof entry.type === 'number') {
+        this.channelTypes.delete(entry.id)
+        this.channelTypes.set(entry.id, entry.type)
+      }
+    }
+    while (this.channelTypes.size > MAX_CHANNEL_TYPES) {
+      const oldest = this.channelTypes.keys().next().value
+      if (oldest === undefined) break
+      this.channelTypes.delete(oldest)
+    }
+  }
+
+  private async onMessage(message: MessageCreateEvent): Promise<void> {
+    const bot = this.botUser
+    if (!bot || !message?.id || !message.channel_id) {
+      return
+    }
+    if (message.channel_type === undefined && this.channelTypes.has(message.channel_id)) {
+      message.channel_type = this.channelTypes.get(message.channel_id)
+    }
+    const wake = classifyMessage(message, {
+      botUserId: bot.id,
+      respondToDMs: this.config.respondToDMs,
+      ignoreBots: this.config.ignoreBots,
+      followedThreads: this.followed,
+      allowedChannels: new Set(this.config.allowedChannels)
+    })
+    if (!wake || !this.recent.add(message.id)) {
+      return
+    }
+    const now = runtime.clock.now()
+    if (this.wakeWindow.waitMs(now) > 0) {
+      this.recordWake(wakeEvent(wake, this.config.serverUrl), false, `More than ${WAKES_PER_MINUTE} wakes a minute; skipped`)
+      return
+    }
+    this.wakeWindow.record(now)
+    const inThread = isThreadChannel(message.channel_type)
+    if (inThread && wake.kind === 'mention') {
+      this.follow(message.channel_id)
+    }
+    const event = wakeEvent(wake, this.config.serverUrl)
+    this.inbox = [event, ...this.inbox].slice(0, INBOX_SIZE)
+
+    const outcome =
+      this.config.trigger === 'agent' ? await this.launchAgent(event) : await this.callWebhook(event)
+    this.recordWake(event, outcome.ok, outcome.ok ? null : outcome.error)
+    if (!outcome.ok) {
+      return
+    }
+    this.addPending({
+      messageId: message.id,
+      channelId: message.channel_id,
+      conversationId: inThread || wake.kind === 'dm' ? message.channel_id : null,
+      terminalId: outcome.terminalId,
+      createdAt: now
+    })
+    if (this.config.reactions) {
+      await this.react(message.channel_id, message.id, EYES)
+    }
+    this.publish()
+  }
+
+  private async launchAgent(
+    event: WakeEvent
+  ): Promise<{ ok: true; terminalId: string | null } | { ok: false; error: string }> {
+    if (!this.config.workspaceId || !this.config.agent) {
+      return { ok: false, error: 'Pick a workspace and an agent in the Fluxer panel' }
+    }
+    try {
+      const result = await this.orca.host.call('agent.launch', {
+        workspaceId: this.config.workspaceId,
+        agent: this.config.agent,
+        prompt: agentPrompt(event, this.config.extraInstructions)
+      })
+      return { ok: true, terminalId: result.terminalId }
+    } catch (error) {
+      return { ok: false, error: `agent.launch failed: ${describe(error)}` }
+    }
+  }
+
+  private async callWebhook(
+    event: WakeEvent
+  ): Promise<{ ok: true; terminalId: null } | { ok: false; error: string }> {
+    if (!isValidWebhookUrl(this.config.webhookUrl)) {
+      return { ok: false, error: 'Paste the automation webhook URL in the Fluxer panel' }
+    }
+    const delivery = await deliverWebhook({
+      url: this.config.webhookUrl,
+      secret: this.webhookSecret,
+      event,
+      fetch: runtime.fetch,
+      now: runtime.clock.now()
+    })
+    return delivery.ok ? { ok: true, terminalId: null } : { ok: false, error: `Webhook: ${delivery.error}` }
+  }
+
+  private recordWake(event: WakeEvent, ok: boolean, error: string | null): void {
+    this.lastWake = {
+      at: runtime.clock.now(),
+      kind: event.kind,
+      channelId: event.channel_id,
+      messageId: event.message_id,
+      author: event.author.username,
+      ok,
+      error
+    }
+    if (!ok) {
+      this.orca.log(`wake ${event.message_id}: ${error ?? 'failed'}`)
+    }
+    this.publish()
+  }
+
+  // ---- seen / done reactions ----
+
+  private addPending(entry: Pending): void {
+    const cutoff = runtime.clock.now() - PENDING_TTL_MS
+    for (const [id, pending] of this.pending) {
+      if (pending.createdAt < cutoff || this.pending.size >= MAX_PENDING) {
+        this.pending.delete(id)
+      }
+    }
+    this.pending.set(entry.messageId, entry)
+  }
+
+  private onPosted(channelId: string, replyTo: string | null): void {
+    if (replyTo && this.pending.has(replyTo)) {
+      void this.resolve(replyTo, DONE)
+      return
+    }
+    for (const pending of this.pending.values()) {
+      if (pending.conversationId === channelId) {
+        void this.resolve(pending.messageId, DONE)
+        return
+      }
+    }
+  }
+
+  private onAgentStatus(payload: PluginEvents['agent.status.changed']): void {
+    if (!payload.terminalId || payload.state !== 'done') {
+      return
+    }
+    for (const pending of this.pending.values()) {
+      if (pending.terminalId === payload.terminalId) {
+        const outcome = payload.mainAgent?.outcome
+        const failed = outcome === 'failure' || outcome === 'cancellation' || outcome === 'interruption'
+        void this.resolve(pending.messageId, failed ? FAILED : DONE)
+        return
+      }
+    }
+  }
+
+  private async resolve(messageId: string, emoji: string): Promise<void> {
+    const pending = this.pending.get(messageId)
+    if (!pending) {
+      return
+    }
+    this.pending.delete(messageId)
+    if (this.config.reactions) {
+      await this.react(pending.channelId, messageId, EYES, true)
+      await this.react(pending.channelId, messageId, emoji)
+    }
+    this.publish()
+  }
+
+  private async react(channelId: string, messageId: string, emoji: string, remove = false): Promise<void> {
+    const rest = this.rest
+    if (!rest) {
+      return
+    }
+    try {
+      if (remove) {
+        await rest.removeReaction(channelId, messageId, emoji)
+      } else {
+        await rest.addReaction(channelId, messageId, emoji)
+      }
+    } catch (error) {
+      this.orca.log(`reaction ${emoji} on ${messageId}: ${describe(error)}`)
+    }
+  }
+
+  // ---- followed threads ----
+
+  private follow(threadId: string): void {
+    if (this.followed.has(threadId)) {
+      return
+    }
+    this.followed.add(threadId)
+    while (this.followed.size > MAX_FOLLOWED) {
+      const oldest = this.followed.values().next().value
+      if (oldest === undefined) break
+      this.followed.delete(oldest)
+    }
+    void this.saveFollowed()
+  }
+
+  private unfollow(threadId: string): void {
+    if (this.followed.delete(threadId)) {
+      void this.saveFollowed()
+    }
+  }
+
+  private async saveFollowed(): Promise<void> {
+    try {
+      await this.orca.storage.set(KEY.followed, [...this.followed])
+    } catch (error) {
+      this.orca.log(`saving followed threads: ${describe(error)}`)
+    }
+    this.publish()
+  }
+
+  // ---- MCP server ----
+
+  private async ensureMcp(): Promise<void> {
+    if (this.mcp || this.stopped) {
+      return
+    }
+    const server = new McpHttpServer({
+      port: runtime.port,
+      tools: () => this.tools,
+      serverInfo: { name: 'fluxer', version: VERSION },
+      log: (message) => this.orca.log(message),
+      createOAuth: (issuer, resource) =>
+        new OAuthServer({
+          issuer,
+          resource,
+          now: () => runtime.clock.now(),
+          pairing: { redeem: (code) => this.redeemPairing(code) },
+          store: {
+            load: async () => {
+              this.oauthState ??= parseOAuthState(await this.orca.storage.get(KEY.oauth))
+              return this.oauthState
+            },
+            save: async (state) => {
+              this.oauthState = state
+              await this.orca.storage.set(KEY.oauth, state as unknown as Parameters<OrcaWorkerApi['storage']['set']>[1])
+              this.publish()
+            }
+          }
+        })
+    })
+    try {
+      await server.start()
+      this.mcp = server
+      this.mcpError = null
+    } catch (error) {
+      const code = (error as { code?: unknown }).code
+      this.mcpError =
+        code === 'EADDRINUSE'
+          ? `Port ${runtime.port} is taken by another program, so agents cannot reach the Fluxer tools. Close it and restart the connection.`
+          : `MCP server did not start: ${describe(error)}`
+      this.orca.log(this.mcpError)
+    }
+  }
+
+  private redeemPairing(code: string): boolean {
+    const pairing = this.pairing
+    const typed = code.replace(/[\s-]/g, '').toUpperCase()
+    if (!pairing || pairing.expiresAt < runtime.clock.now() || !safeEqual(typed, pairing.code)) {
+      return false
+    }
+    this.pairing = null
+    this.publish()
+    return true
+  }
+
+  private newPairing(): void {
+    let code = ''
+    for (let index = 0; index < 8; index += 1) {
+      code += PAIRING_ALPHABET[randomInt(PAIRING_ALPHABET.length)]
+    }
+    this.pairing = { code, expiresAt: runtime.clock.now() + PAIRING_TTL_MS }
+    this.mcp?.oauth?.resetPairingAttempts()
+  }
+
+  // ---- panel ----
+
+  private registerHandlers(): void {
+    const panels = this.orca.panels
+    panels.handle('state.get', () => this.snapshot())
+    panels.handle('config.save', async (input) => {
+      const previous = this.config
+      const next = this.validateConfig({ ...previous, ...input })
+      this.config = next
+      await this.orca.storage.set(KEY.config, next)
+      if (next.serverUrl !== previous.serverUrl && this.token) {
+        void this.connect()
+      }
+      this.publish()
+      return this.snapshot()
+    })
+    panels.handle('token.set', async (input) => {
+      const token = String(input?.token ?? '').trim().replace(/^Bot\s+/i, '')
+      if (token === '' || token.length > 512 || /\s/.test(token)) {
+        throw hostCode('invalid_params', 'Paste the bot token exactly as Fluxer shows it')
+      }
+      if (this.protection === 'unavailable') {
+        throw hostCode(
+          'unavailable',
+          'This computer has no OS key store for plugin secrets, so the token cannot be kept safely'
+        )
+      }
+      await this.orca.secrets.set(KEY.token, token)
+      this.token = token
+      void this.connect()
+      return this.snapshot()
+    })
+    panels.handle('token.clear', async () => {
+      await this.orca.secrets.delete(KEY.token)
+      this.token = null
+      this.disconnect()
+      await this.mcp?.stop()
+      this.mcp = null
+      this.setConnection('no-token', null)
+      return this.snapshot()
+    })
+    panels.handle('webhookSecret.set', async (input) => {
+      const secret = String(input?.secret ?? '').trim()
+      if (secret === '') {
+        await this.orca.secrets.delete(KEY.webhookSecret)
+        this.webhookSecret = null
+      } else {
+        if (!/^whsec_[A-Za-z0-9+/=]{16,}$/.test(secret)) {
+          throw hostCode('invalid_params', 'A signing secret starts with whsec_')
+        }
+        await this.orca.secrets.set(KEY.webhookSecret, secret)
+        this.webhookSecret = secret
+      }
+      this.publish()
+      return this.snapshot()
+    })
+    panels.handle('pairing.new', () => {
+      this.newPairing()
+      this.publish()
+      return this.snapshot()
+    })
+    panels.handle('mcp.revokeAll', async () => {
+      if (this.mcp?.oauth) {
+        await this.mcp.oauth.revokeAll()
+      } else {
+        this.oauthState = emptyOAuthState()
+        await this.orca.storage.set(KEY.oauth, this.oauthState as unknown as Parameters<OrcaWorkerApi['storage']['set']>[1])
+      }
+      this.publish()
+      return this.snapshot()
+    })
+    panels.handle('connection.restart', async () => {
+      if (!this.mcp) {
+        await this.ensureMcp()
+      }
+      void this.connect()
+      return this.snapshot()
+    })
+    panels.handle('workspaces.list', async () => {
+      const result = await this.orca.host.call('workspace.list', {})
+      const workspaces: WorkspaceChoice[] = result.workspaces
+        .filter((workspace) => workspace.hostId === 'local' || workspace.hostId === null)
+        .map((workspace) => ({ id: workspace.id, name: workspace.name, project: workspace.project ?? null }))
+      return { workspaces }
+    })
+  }
+
+  private validateConfig(raw: FluxerConfig): FluxerConfig {
+    const serverUrl = normalizeServerUrl(String(raw.serverUrl ?? ''))
+    if (serverUrl === null) {
+      throw hostCode('invalid_params', 'The server address must be an http(s) URL, such as https://fluxer.com')
+    }
+    if (raw.webhookUrl && !isValidWebhookUrl(String(raw.webhookUrl))) {
+      throw hostCode('invalid_params', 'The webhook URL must be https')
+    }
+    if (Array.isArray(raw.allowedChannels) && raw.allowedChannels.some((id) => !/^[0-9]{1,20}$/.test(String(id)))) {
+      throw hostCode('invalid_params', 'Channel ids are digits only')
+    }
+    return sanitizeConfig({ ...raw, serverUrl })
+  }
+
+  private snapshot(): FluxerState {
+    const pairing = this.pairing && this.pairing.expiresAt > runtime.clock.now() ? this.pairing : null
+    const bot = this.botUser
+    return {
+      config: this.config,
+      hasToken: this.token !== null,
+      hasWebhookSecret: this.webhookSecret !== null,
+      secretsProtection: this.protection,
+      connection: {
+        state: this.connection.state,
+        detail: this.connection.detail,
+        bot: bot ? bot.username : null
+      },
+      mcp: {
+        url: `http://127.0.0.1:${this.mcp?.port || runtime.port}/mcp`,
+        listening: this.mcp !== null,
+        error: this.mcpError,
+        pairingCode: pairing ? `${pairing.code.slice(0, 4)}-${pairing.code.slice(4)}` : null,
+        pairingExpiresAt: pairing?.expiresAt ?? null,
+        clients: Object.keys(this.oauthState?.clients ?? {}).length
+      },
+      lastWake: this.lastWake,
+      pendingReplies: this.pending.size,
+      followedThreads: this.followed.size,
+      automationPrompt: `${REPLY_INSTRUCTIONS}\nThe webhook body is the Fluxer event as JSON.`
+    }
+  }
+
+  private publish(): void {
+    if (this.stopped) {
+      return
+    }
+    try {
+      this.orca.panels.post('state.changed', this.snapshot())
+    } catch (error) {
+      this.orca.log(`panel post: ${describe(error)}`)
+    }
+    void this.updateStatusBar()
+  }
+
+  private async updateStatusBar(): Promise<void> {
+    const state = this.connection.state
+    const tone =
+      state === 'ready'
+        ? 'success'
+        : state === 'failed' || this.mcpError
+          ? 'danger'
+          : state === 'no-token'
+            ? 'neutral'
+            : 'warning'
+    const bot = this.botUser ? `@${this.botUser.username}` : null
+    const tooltip =
+      state === 'ready'
+        ? `Fluxer: connected as ${bot ?? 'the bot'}`
+        : state === 'no-token'
+          ? 'Fluxer: no bot token yet'
+          : `Fluxer: ${state}${this.connection.detail ? ` (${this.connection.detail})` : ''}`
+    const key = `${tone}|${tooltip}|${this.mcpError ?? ''}`
+    if (key === this.lastStatusKey) {
+      return
+    }
+    this.lastStatusKey = key
+    try {
+      await this.orca.host.call('statusBar.update', {
+        id: 'status',
+        text: 'Fluxer',
+        icon: 'plug',
+        tone,
+        tooltip: this.mcpError ? `${tooltip}. ${this.mcpError}` : tooltip
+      })
+    } catch {
+      // Not in the desktop app, or the item is hidden; nothing to show.
+    }
+  }
+
+  private async readProtection(): Promise<FluxerState['secretsProtection']> {
+    try {
+      const result = await this.orca.host.call('secrets.protection', {})
+      return result.status
+    } catch {
+      return 'unknown'
+    }
+  }
+
+  private async safeSecret(key: string): Promise<string | null> {
+    try {
+      return await this.orca.secrets.get(key)
+    } catch (error) {
+      this.orca.log(`reading secret ${key}: ${describe(error)}`)
+      return null
+    }
+  }
+
+  private async notify(title: string, body: string): Promise<void> {
+    try {
+      await this.orca.host.call('notifications.show', { title, body })
+    } catch {
+      // Notifications are a courtesy.
+    }
+  }
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+let current: FluxerPlugin | null = null
+
+export default async function activate(orca: OrcaWorkerApi): Promise<void> {
+  current = new FluxerPlugin(orca)
+  await current.start()
+}
+
+export async function deactivate(): Promise<void> {
+  const plugin = current
+  current = null
+  await plugin?.stop()
+}

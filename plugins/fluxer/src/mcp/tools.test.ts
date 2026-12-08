@@ -1,0 +1,134 @@
+import { assert, describe, test } from 'orca/testing'
+import type { FetchLike } from '../fluxer/instance'
+import { FluxerRest } from '../fluxer/rest'
+import { createTools, isAllowedUploadPath, splitMessage, type ToolContext } from './tools'
+
+const BOT = '100'
+
+describe('splitMessage', () => {
+  test('pieces stay within 4000 characters and rejoin to the original at word breaks', () => {
+    const text = Array.from({ length: 2500 }, (_, index) => `word${index}`).join(' ')
+    const pieces = splitMessage(text)
+    assert.ok(pieces.length > 1)
+    assert.ok(pieces.every((piece) => piece.length <= 4000 && piece === piece.trim()))
+    assert.equal(pieces.join(' '), text)
+  })
+
+  test('prefers a line break and hard-cuts text without breaks', () => {
+    assert.deepEqual(splitMessage(`${'a'.repeat(3000)}\n${'b'.repeat(3000)}`), ['a'.repeat(3000), 'b'.repeat(3000)])
+    assert.deepEqual(
+      splitMessage('x'.repeat(9000)).map((piece) => piece.length),
+      [4000, 4000, 1000]
+    )
+    assert.deepEqual(splitMessage(''), [''])
+  })
+})
+
+describe('isAllowedUploadPath', () => {
+  test('only absolute paths without hidden or dot segments', () => {
+    assert.equal(isAllowedUploadPath('/Users/test/report.pdf'), true)
+    assert.equal(isAllowedUploadPath('C:\\Users\\test\\report.pdf'), true)
+    assert.equal(isAllowedUploadPath('report.pdf'), false)
+    assert.equal(isAllowedUploadPath('./report.pdf'), false)
+    assert.equal(isAllowedUploadPath('/Users/test/../../etc/passwd'), false)
+    assert.equal(isAllowedUploadPath('/Users/test/.ssh/id_ed25519'), false)
+    assert.equal(isAllowedUploadPath('/Users/test/project/.env'), false)
+    assert.equal(isAllowedUploadPath('C:\\Users\\test\\.aws\\credentials'), false)
+  })
+})
+
+/** Tools over a real FluxerRest whose fetch answers from an in-memory channel. */
+function harness() {
+  const requests: { method: string; path: string; body: unknown }[] = []
+  const messages: Record<string, { id: string; channel_id: string; author: { id: string; username: string }; content: string }> = {
+    '500': { id: '500', channel_id: '200', author: { id: BOT, username: 'orcabot' }, content: 'mine' },
+    '501': { id: '501', channel_id: '200', author: { id: '1', username: 'ayse' }, content: 'theirs' }
+  }
+  let nextId = 600
+  const fetch: FetchLike = async (input, init) => {
+    const method = init?.method ?? 'GET'
+    const path = new URL(input).pathname.replace('/api/v1', '')
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : init?.body
+    requests.push({ method, path, body })
+    const single = /^\/channels\/200\/messages\/(\d+)$/.exec(path)
+    if (single && method === 'GET') {
+      const found = messages[single[1]!]
+      return found ? Response.json(found) : Response.json({ message: 'Unknown Message' }, { status: 404 })
+    }
+    if (single && method === 'PATCH') {
+      return Response.json({ ...messages[single[1]!], content: (body as { content: string }).content })
+    }
+    if (single && method === 'DELETE') {
+      return new Response(null, { status: 204 })
+    }
+    if (path === '/channels/200/messages' && method === 'POST') {
+      nextId += 1
+      return Response.json({ id: String(nextId), channel_id: '200', author: { id: BOT, username: 'orcabot' }, content: '' })
+    }
+    throw new Error(`unexpected ${method} ${path}`)
+  }
+  const rest = new FluxerRest({
+    api: 'https://chat.example.test/api',
+    token: 'test-token',
+    fetch,
+    clock: { now: () => 0, sleep: async () => {} }
+  })
+  const posted: { channelId: string; replyTo: string | null; ids: string[] }[] = []
+  const context: ToolContext = {
+    rest: () => rest,
+    botUserId: () => BOT,
+    inbox: () => [],
+    posted: (channelId, replyTo, ids) => posted.push({ channelId, replyTo, ids }),
+    followThread: () => {},
+    leftThread: () => {},
+    isThread: () => false,
+    readFile: async () => {
+      throw new Error('readFile must not be reached')
+    }
+  }
+  const tools = createTools(context)
+  const tool = (name: string) => tools.find((entry) => entry.name === name)!
+  const run = (name: string, args: Record<string, unknown>) => tool(name).call(args, new AbortController().signal)
+  return { run, requests, posted }
+}
+
+describe('Fluxer tools', () => {
+  test('fluxer_edit and fluxer_delete refuse messages the bot did not author', async () => {
+    const { run, requests } = harness()
+    await assert.rejects(run('fluxer_edit', { channel_id: '200', message_id: '501', content: 'x' }), /Only messages the bot sent/)
+    await assert.rejects(run('fluxer_delete', { channel_id: '200', message_id: '501' }), /Only messages the bot sent/)
+    assert.deepEqual(
+      requests.map((entry) => entry.method),
+      ['GET', 'GET']
+    )
+
+    await run('fluxer_edit', { channel_id: '200', message_id: '500', content: 'fixed' })
+    await run('fluxer_delete', { channel_id: '200', message_id: '500' })
+    assert.deepEqual(
+      requests.slice(2).map((entry) => `${entry.method} ${entry.path}`),
+      ['GET /channels/200/messages/500', 'PATCH /channels/200/messages/500', 'GET /channels/200/messages/500', 'DELETE /channels/200/messages/500']
+    )
+  })
+
+  test('fluxer_post splits long text, replies with the first piece only and reports the ids', async () => {
+    const { run, requests, posted } = harness()
+    const result = await run('fluxer_post', { channel_id: '200', reply_to: '501', content: 'y'.repeat(4500) })
+    const bodies = requests.map((entry) => entry.body as { content: string; message_reference?: unknown })
+    assert.deepEqual(
+      bodies.map((body) => [body.content.length, body.message_reference ?? null]),
+      [
+        [4000, { message_id: '501', channel_id: '200' }],
+        [500, null]
+      ]
+    )
+    assert.deepEqual(JSON.parse(result.text), { channel_id: '200', message_ids: ['601', '602'] })
+    assert.deepEqual(posted, [{ channelId: '200', replyTo: '501', ids: ['601', '602'] }])
+  })
+
+  test('fluxer_post refuses relative and hidden upload paths before reading or posting', async () => {
+    const { run, requests } = harness()
+    await assert.rejects(run('fluxer_post', { channel_id: '200', files: [{ path: 'notes.txt' }] }), /Refusing notes\.txt/)
+    await assert.rejects(run('fluxer_post', { channel_id: '200', files: [{ path: '/Users/test/.ssh/id_rsa' }] }), /Refusing/)
+    assert.equal(requests.length, 0)
+  })
+})
