@@ -212,13 +212,18 @@ describe('instance discovery', () => {
           endpoints: {
             api: 'https://internal.example.test/api',
             api_public: 'https://chat.example.test/api/v1/',
-            gateway: 'wss://gateway.example.test/'
+            gateway: 'wss://gateway.example.test/',
+            webapp: 'https://chat.example.test/',
+            invite: 'https://chat.example.test/invite',
+            admin: 'javascript:alert(1)'
           }
         })
     ])
     assert.deepEqual(await discoverInstance('chat.example.test/', fetch), {
       api: 'https://chat.example.test/api',
-      gateway: 'wss://gateway.example.test'
+      gateway: 'wss://gateway.example.test',
+      webapp: 'https://chat.example.test',
+      invite: 'https://chat.example.test/invite'
     })
     assert.equal(sent[0]!.url, 'https://chat.example.test/.well-known/fluxer')
   })

@@ -7,9 +7,11 @@ import type { SocketLike, Timers } from './fluxer/gateway'
 import type { FetchLike } from './fluxer/instance'
 import * as worker from './worker'
 import { configureRuntime } from './worker'
+import { BOT_PERMISSIONS } from './permissions'
 
 const NOW = 1_700_000_000_000
 const SERVER = 'https://chat.example.test'
+const APP_ID = '555000'
 const WEBHOOK = 'https://hooks.example.test/w/abc'
 // Base64 of 24 fixed bytes: a fake signing secret.
 const SECRET_BYTES = Buffer.from('fake-signing-secret-1234')
@@ -42,6 +44,8 @@ let routes: ((url: URL, method: string, body: string | undefined) => Response | 
 let botsDir = '/nonexistent/orca-bots'
 /** Every timer the worker set, so a test can fire one by hand. */
 let scheduled: { fn: () => void; ms: number }[] = []
+/** Moves the worker's clock forward, for expiry tests. */
+let skew = 0
 
 /** Fake network: only *.example.test answers, so nothing can reach a real server. */
 function fakeNetwork() {
@@ -68,6 +72,9 @@ function fakeNetwork() {
     }
     if (input === `${SERVER}/api/v1/users/@me`) {
       return Response.json({ id: '100', username: 'orcabot', bot: true })
+    }
+    if (input === `${SERVER}/api/v1/applications/@me`) {
+      return Response.json({ id: APP_ID, name: 'Hoshi' })
     }
     if (url.pathname.includes('/reactions/')) {
       return new Response(null, { status: 204 })
@@ -96,7 +103,7 @@ function fakeNetwork() {
     },
     timers,
     // Sleeping moves the clock, so the REST limiter's waits end the way they do for real.
-    clock: { now: () => NOW + slept, sleep: async (ms) => void (slept += Math.max(1, ms)) },
+    clock: { now: () => NOW + slept + skew, sleep: async (ms) => void (slept += Math.max(1, ms)) },
     random: () => 0.5,
     orcaBotsDir: botsDir
   })
@@ -161,6 +168,7 @@ afterEach(async () => {
   configureRuntime()
   routes = null
   scheduled = []
+  skew = 0
   if (botsDir.startsWith(tmpdir())) {
     await rm(botsDir, { recursive: true, force: true })
   }
@@ -347,7 +355,7 @@ describe('worker', () => {
     assert.equal(sockets[0]!.url, 'wss://gateway.example.test/?v=1&encoding=json')
     assert.deepEqual(
       requests.map((request) => request.url),
-      [`${SERVER}/.well-known/fluxer`, `${SERVER}/api/v1/users/@me`]
+      [`${SERVER}/.well-known/fluxer`, `${SERVER}/api/v1/users/@me`, `${SERVER}/api/v1/applications/@me`]
     )
     assert.equal(requests[1]!.headers.authorization, 'Bot test-token')
 
@@ -673,5 +681,309 @@ describe('headless setup', () => {
     assert.equal(tools.status, 200)
     const listed = (await tools.json()) as { result: { tools: { name: string }[] } }
     assert.ok(listed.result.tools.some((tool) => tool.name === 'fluxer_post'))
+  })
+})
+
+/** Signs in to the MCP server the way Orca does after oauth.approve; returns a bearer token. */
+async function mcpBearer(w: TestWorker, setup?: string): Promise<string> {
+  setup ??= await setupCode(w)
+  const base = new URL((await w.request('state.get')).mcp.url).origin
+  const redirectUri = 'http://127.0.0.1:47123/callback'
+  const registered = await post(w, '/oauth/register', { redirect_uris: [redirectUri], client_name: 'Orca' })
+  const clientId = registered.json.client_id as string
+  const verifier = 'v'.repeat(64)
+  const authorize = new URL(`${base}/oauth/authorize`)
+  for (const [name, value] of Object.entries({
+    response_type: 'code',
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    code_challenge: createHash('sha256').update(verifier).digest('base64url'),
+    code_challenge_method: 'S256',
+    state: 's',
+    resource: `${base}/mcp`
+  })) {
+    authorize.searchParams.set(name, value)
+  }
+  const approved = await post(w, '/setup', { code: setup, action: 'oauth.approve', input: { authorizationUrl: authorize.toString() } })
+  const code = new URL(approved.json.redirect as string).searchParams.get('code')!
+  const token = await fetch(`${base}/oauth/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'authorization_code', code, code_verifier: verifier, client_id: clientId, redirect_uri: redirectUri })
+  })
+  return ((await token.json()) as { access_token: string }).access_token
+}
+
+async function callTool(
+  w: TestWorker,
+  bearer: string,
+  name: string,
+  args: Record<string, unknown>
+): Promise<{ status: number; text: string; isError: boolean }> {
+  const base = new URL((await w.request('state.get')).mcp.url).origin
+  const response = await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${bearer}` },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+  })
+  if (response.status !== 200) {
+    return { status: response.status, text: await response.text(), isError: true }
+  }
+  const body = (await response.json()) as { result: { content: { text: string }[]; isError: boolean } }
+  return { status: 200, text: body.result.content.map((part) => part.text).join('\n'), isError: body.result.isError }
+}
+
+const dm = (id: string, authorId: string, content: string) => ({
+  id,
+  channel_id: '700',
+  guild_id: null,
+  channel_type: 1,
+  author: { id: authorId, username: `user${authorId}` },
+  content
+})
+
+const prompts = (w: TestWorker): string[] => (w.host.callsOf('agent.launch') as { prompt: string }[]).map((call) => call.prompt)
+
+describe('invite link', () => {
+  test('the invite link carries the application id from Fluxer and the permission integer', async () => {
+    const { worker: w, sockets } = await start({ token: FAKE_TOKEN })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    const { invite } = await w.request('state.get')
+    assert.equal(invite.applicationId, APP_ID)
+    assert.equal(invite.permissions, BOT_PERMISSIONS)
+    assert.equal(invite.url, `${SERVER}/oauth2/authorize?client_id=${APP_ID}&scope=bot&permissions=${BOT_PERMISSIONS}`)
+    assert.equal(invite.error, null)
+  })
+
+  test('when Fluxer hides the application, the id in the settings builds the link and the error is shown without it', async () => {
+    routes = (url) => (url.pathname === '/api/v1/applications/@me' ? Response.json({ message: 'nope' }, { status: 403 }) : null)
+    const { worker: w, sockets } = await start({ token: FAKE_TOKEN })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    let { invite } = await w.request('state.get')
+    assert.equal(invite.url, null)
+    assert.match(invite.error ?? '', /application id/)
+    await w.request('config.save', { applicationId: '777' })
+    invite = (await w.request('state.get')).invite
+    assert.equal(invite.url, `${SERVER}/oauth2/authorize?client_id=777&scope=bot&permissions=${BOT_PERMISSIONS}`)
+  })
+})
+
+describe('owner pairing', () => {
+  async function waiting() {
+    const started = await start({ token: FAKE_TOKEN, config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude' } })
+    await until(() => started.sockets.length === 1, 'the gateway socket')
+    handshake(started.sockets[0]!)
+    const setup = await setupCode(started.worker)
+    const claim = await post(started.worker, '/setup', { code: setup, action: 'owner.claim' })
+    assert.equal(claim.status, 200)
+    const code = claim.json.code as string
+    assert.match(code, /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/)
+    return { ...started, code, setup }
+  }
+
+  test('the first DM with the code pairs its sender; other DMs meanwhile and the code itself never reach the agent', async () => {
+    const { worker: w, sockets, requests, code, setup } = await waiting()
+    const send = (s: number, message: unknown) => sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s, d: message })
+    send(2, dm('601', '7', 'hello, who are you?'))
+    send(3, dm('602', '7', 'ABCD-EFGH'))
+    await until(() => reactions(requests).some((line) => line.includes('/602/reactions/⚠️')), 'the wrong-code reaction')
+    send(4, dm('603', '7', code.toLowerCase().replace('-', '')))
+    await until(() => reactions(requests).some((line) => line.includes('/603/reactions/✅')), 'the paired reaction')
+
+    const state = await w.request('state.get')
+    assert.deepEqual(state.owner.users, [{ id: '7', name: 'user7' }])
+    assert.equal(state.owner.adminTools, true)
+    assert.equal(state.owner.claimPending, false)
+    assert.deepEqual(state.config.ownerUsers, ['7'])
+    assert.deepEqual(state.config.dmAllowedUsers, ['7'])
+    assert.equal(state.config.respondToDMs, true)
+
+    // The code works once: a second sender with it is just a stranger's DM.
+    send(5, dm('604', '8', code))
+    // The new owner's next DM wakes the agent with an admin grant.
+    send(6, dm('605', '7', 'pin the release notes'))
+    await until(() => prompts(w).length === 1, 'the owner wake')
+    assert.match(prompts(w)[0]!, /"message_id": "605"/)
+    assert.match(prompts(w)[0]!, /"admin_grant": "/)
+    assert.equal((await w.request('state.get')).config.ownerUsers.length, 1)
+
+    const status = await post(w, '/setup', { code: setup, action: 'owner.status' })
+    assert.deepEqual((status.json.users as unknown[])[0], { id: '7', name: 'user7' })
+    const seenByAgent = [...prompts(w), (await callTool(w, await mcpBearer(w, setup), 'fluxer_find', {})).text].join('\n')
+    const recorded = [...w.logs, JSON.stringify(w.host.data().storage), JSON.stringify(w.posts)].join('\n')
+    for (const form of [code, code.replace('-', ''), code.toLowerCase().replace('-', '')]) {
+      assert.equal(seenByAgent.includes(form), false, 'the pairing code reached the agent')
+      assert.equal(recorded.includes(form), false, 'the pairing code reached a log or storage')
+    }
+    assert.ok(w.logs.includes('owner paired: user7 (7)'))
+  })
+
+  test('a mention in a channel can pair too; five wrong codes void the claim', async () => {
+    const { worker: w, sockets, code } = await waiting()
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2 + attempt, d: { ...mention, id: `70${attempt}`, content: '<@100> WRNG-CDE2' } })
+    }
+    await until(() => w.logs.some((line) => line.includes('too many wrong codes')), 'the void')
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 9, d: { ...mention, id: '709', content: `<@100> ${code}` } })
+    await until(() => prompts(w).length === 1, 'the plain mention')
+    const state = await w.request('state.get')
+    assert.deepEqual(state.config.ownerUsers, [])
+    assert.equal(state.owner.claimPending, false)
+    // After the void the message is an ordinary mention; the agent gets the text, as for anyone.
+    assert.equal(prompts(w)[0]!.includes(`"admin_grant":`), false)
+  })
+
+  test('an expired code pairs nobody; it is then plain text', async () => {
+    const { worker: w, sockets, code } = await waiting()
+    skew = 11 * 60 * 1000
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: { ...mention, id: '801', content: `<@100> ${code}` } })
+    await until(() => prompts(w).length === 1, 'the mention')
+    const state = await w.request('state.get')
+    assert.deepEqual(state.config.ownerUsers, [])
+    assert.equal(state.owner.claimPending, false)
+    assert.equal(prompts(w)[0]!.includes(`"admin_grant":`), false)
+  })
+})
+
+describe('admin tools', () => {
+  async function withOwner() {
+    const started = await start({
+      token: FAKE_TOKEN,
+      config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude', reactions: false, ownerUsers: ['7'], dmAllowedUsers: ['7'] }
+    })
+    await until(() => started.sockets.length === 1, 'the gateway socket')
+    handshake(started.sockets[0]!)
+    const bearer = await mcpBearer(started.worker)
+    return { ...started, bearer }
+  }
+  const grantOf = (prompt: string): string => /"admin_grant": "([^"]+)"/.exec(prompt)?.[1] ?? ''
+
+  const EVERY_TOOL: [string, Record<string, unknown>][] = [
+    ['fluxer_admin_list', { guild_id: '900', what: 'channels' }],
+    ['fluxer_channel_create', { guild_id: '900', name: 'ops' }],
+    ['fluxer_channel_edit', { channel_id: '200', name: 'ops' }],
+    ['fluxer_role_set', { guild_id: '900', user_id: '1', role_id: '33' }],
+    ['fluxer_pin', { channel_id: '200', message_id: '400' }],
+    ['fluxer_message_remove', { channel_id: '200', message_id: '400' }],
+    ['fluxer_invite_create', { channel_id: '200' }]
+  ]
+
+  test("a non-owner's event gets no grant, and every admin tool refuses it; nothing reaches Fluxer", async () => {
+    const { worker: w, sockets, requests, bearer } = await withOwner()
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: mention })
+    await until(() => prompts(w).length === 1, 'the mention')
+    assert.equal(prompts(w)[0]!.includes(`"admin_grant":`), false)
+    const before = requests.length
+    for (const [name, args] of EVERY_TOOL) {
+      for (const grant of ['', 'made-up-grant']) {
+        const result = await callTool(w, bearer, name, { ...args, grant, event_message_id: '400' })
+        assert.equal(result.isError, true, `${name} ran without a grant`)
+        assert.match(result.text, /admin_grant of an owner's message/)
+      }
+    }
+    assert.equal(requests.length, before)
+  })
+
+  test("an owner's event works; its grant is bound to that message, expires, and fluxer_find never shows it", async () => {
+    const pins: string[] = []
+    routes = (url, method) => {
+      if (url.pathname.startsWith('/api/v1/channels/700/pins/')) {
+        pins.push(`${method} ${url.pathname}`)
+        return new Response(null, { status: 204 })
+      }
+      return null
+    }
+    const { worker: w, sockets, bearer } = await withOwner()
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: dm('901', '7', 'pin this') })
+    await until(() => prompts(w).length === 1, 'the owner wake')
+    const grant = grantOf(prompts(w)[0]!)
+    assert.ok(grant.length >= 30)
+
+    const pinned = await callTool(w, bearer, 'fluxer_pin', { grant, event_message_id: '901', channel_id: '700', message_id: '901' })
+    assert.equal(pinned.isError, false, pinned.text)
+    assert.deepEqual(pins, ['PUT /api/v1/channels/700/pins/901'])
+
+    const other = await callTool(w, bearer, 'fluxer_pin', { grant, event_message_id: '400', channel_id: '700', message_id: '901' })
+    assert.equal(other.isError, true)
+    assert.match(other.text, /belongs to another message/)
+
+    const found = await callTool(w, bearer, 'fluxer_find', {})
+    assert.equal(found.isError, false)
+    assert.match(found.text, /901/)
+    assert.equal(found.text.includes(grant), false)
+    assert.equal(found.text.includes('admin_grant'), false)
+    assert.equal(w.logs.join('\n').includes(grant), false)
+
+    skew = 16 * 60 * 1000
+    const late = await callTool(w, bearer, 'fluxer_pin', { grant, event_message_id: '901', channel_id: '700', message_id: '901' })
+    assert.equal(late.isError, true)
+    assert.match(late.text, /expired/)
+    assert.equal(pins.length, 1)
+  })
+
+  test('a Fluxer 403 names the missing permission', async () => {
+    routes = (url, method) =>
+      url.pathname === '/api/v1/guilds/900/channels' && method === 'POST'
+        ? Response.json({ code: 'MISSING_PERMISSIONS', message: 'Missing Permissions' }, { status: 403 })
+        : null
+    const { worker: w, sockets, bearer } = await withOwner()
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: dm('902', '7', 'make a channel') })
+    await until(() => prompts(w).length === 1, 'the owner wake')
+    const result = await callTool(w, bearer, 'fluxer_channel_create', {
+      grant: grantOf(prompts(w)[0]!),
+      event_message_id: '902',
+      guild_id: '900',
+      name: 'ops'
+    })
+    assert.equal(result.isError, true)
+    assert.match(result.text, /lacks the MANAGE_CHANNELS permission/)
+  })
+
+  test('with no owner the admin tools are off, even with a grant issued earlier', async () => {
+    const { worker: w, sockets, bearer } = await withOwner()
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: dm('903', '7', 'list the roles') })
+    await until(() => prompts(w).length === 1, 'the owner wake')
+    await w.request('config.save', { ownerUsers: [] })
+    const result = await callTool(w, bearer, 'fluxer_admin_list', {
+      grant: grantOf(prompts(w)[0]!),
+      event_message_id: '903',
+      guild_id: '900',
+      what: 'roles'
+    })
+    assert.equal(result.isError, true)
+    assert.match(result.text, /Admin tools are off/)
+  })
+})
+
+describe('reset', () => {
+  test('plugin.reset forgets the token, secrets, sign-ins, owners and settings, and says what it removed', async () => {
+    const { worker: w, sockets } = await start({
+      token: FAKE_TOKEN,
+      secret: SECRET,
+      config: { trigger: 'webhook', webhookUrl: WEBHOOK, ownerUsers: ['7'], dmAllowedUsers: ['7'] }
+    })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    const setup = await setupCode(w)
+    const bearer = await mcpBearer(w, setup)
+    assert.equal((await callTool(w, bearer, 'fluxer_find', {})).status, 200)
+
+    const reset = await post(w, '/setup', { code: setup, action: 'plugin.reset' })
+    assert.equal(reset.status, 200)
+    const removed = reset.json.removed as string[]
+    for (const item of ['bot token', 'webhook signing secret', 'MCP sign-ins (1)', 'owners (1)']) {
+      assert.ok(removed.includes(item), `reset did not list ${item}`)
+    }
+    assert.deepEqual(w.host.data().secrets, {})
+    assert.equal('config' in w.host.data().storage, false)
+    assert.equal((await callTool(w, bearer, 'fluxer_find', {})).status, 401, 'the old sign-in still works')
+    const state = await w.request('state.get')
+    assert.equal(state.connection.state, 'no-token')
+    assert.deepEqual(state.config.ownerUsers, [])
+    assert.equal(state.config.webhookUrl, '')
+    assert.equal(state.mcp.listening, true)
+    assert.equal(reset.text.includes(FAKE_TOKEN) || reset.text.includes(SECRET), false)
   })
 })

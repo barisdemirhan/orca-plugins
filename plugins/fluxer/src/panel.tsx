@@ -20,7 +20,7 @@ import {
   Textarea,
   type PanelContext
 } from 'orca'
-import type { FluxerConfig, FluxerState, IdentityGuild, WorkspaceChoice } from './protocol'
+import type { FluxerConfig, FluxerState, IdentityGuild, OwnerClaim, WorkspaceChoice } from './protocol'
 
 const AGENTS = ['claude', 'codex', 'gemini', 'opencode', 'copilot', 'cursor', 'droid', 'kimi', 'qwen-code', 'grok', 'kiro', 'pi']
 
@@ -36,6 +36,7 @@ const dmUsersDraft = atom<string | null>(null)
 const instructionsDraft = atom<string | null>(null)
 const orcaBotDraft = atom<string | null>(null)
 const avatarPathDraft = atom<string | null>(null)
+const ownerClaim = atom<OwnerClaim | null>(null)
 
 async function run(action: () => Promise<FluxerState>): Promise<boolean> {
   try {
@@ -378,7 +379,7 @@ function IdentityCard({ current }: { current: FluxerState }) {
           onSubmit={(value) => void save({ orcaBot: value.trim() }).then((ok) => ok && set(orcaBotDraft, null))}
         />
         <Input
-          label="Avatar file instead (PNG or JPEG path; needed for mascot avatars)"
+          label="Avatar file instead (PNG or JPEG path; overrides the Orca bot's avatar.png)"
           value={avatarPath}
           placeholder="/home/me/avatar.png"
           onChange={(value) => set(avatarPathDraft, value)}
@@ -442,6 +443,59 @@ function IdentityCard({ current }: { current: FluxerState }) {
             onPress={() => void run(() => plugin.request('identity.sync'))}
           >
             Sync now
+          </Button>
+        </Row>
+      </Stack>
+    </Card>
+  )
+}
+
+async function claimOwner(): Promise<void> {
+  try {
+    set(ownerClaim, await plugin.request('owner.claim'))
+    set(error, null)
+    await run(() => plugin.request('state.get'))
+  } catch (failure) {
+    set(error, failure instanceof Error ? failure.message : String(failure))
+  }
+}
+
+function OwnerCard({ current }: { current: FluxerState }) {
+  const owner = current.owner
+  const invite = current.invite
+  const claim = read(ownerClaim)
+  const showCode = claim !== null && owner.claimPending && claim.expiresAt === owner.claimExpiresAt
+  return (
+    <Card title="Servers and owner" description="Add the bot to a server, and pair yourself as its owner for the admin tools.">
+      <Stack gap="sm">
+        {invite.url ? (
+          <Stack gap="xs">
+            <Text size="xs" muted>
+              Invite link (permissions {invite.permissions}):
+            </Text>
+            <Code block>{invite.url}</Code>
+          </Stack>
+        ) : (
+          <Text size="xs" muted>
+            {invite.error ?? 'The invite link appears once the bot is connected.'}
+          </Text>
+        )}
+        <Text size="sm">
+          {owner.users.length > 0
+            ? `Owner: ${owner.users.map((user) => user.name ?? user.id).join(', ')}`
+            : 'No owner yet: the admin tools are off.'}
+        </Text>
+        {showCode ? (
+          <Row justify="between">
+            <Code>{claim.code}</Code>
+            <Text size="xs" muted>
+              DM only this code to the bot within 10 minutes. In a channel others would see it.
+            </Text>
+          </Row>
+        ) : null}
+        <Row gap="xs">
+          <Button variant="outline" disabled={current.connection.state !== 'ready'} onPress={() => void claimOwner()}>
+            {owner.users.length > 0 ? 'Pair another owner' : 'Pair the owner'}
           </Button>
         </Row>
       </Stack>
@@ -517,6 +571,7 @@ export default function Panel() {
       ) : null}
       <ConnectionCard current={current} />
       <TriggerCard current={current} />
+      <OwnerCard current={current} />
       <IdentityCard current={current} />
       <McpCard current={current} />
     </Stack>

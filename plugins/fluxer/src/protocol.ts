@@ -18,6 +18,10 @@ export type FluxerConfig = {
   allowedChannels: string[]
   /** When non-empty and DMs are on, only DMs from these Fluxer user ids wake the bot. */
   dmAllowedUsers: string[]
+  /** Fluxer user ids whose wakes may use the admin tools; empty: admin tools are off. */
+  ownerUsers: string[]
+  /** The Fluxer application id, when `/applications/@me` cannot be read; used for the invite link. */
+  applicationId: string
   /** 👀 when a message is handed on, ✅ when answered, ⚠️ when the agent failed. */
   reactions: boolean
   /** The Orca bot (name or id) whose name and avatar the Fluxer bot takes; empty: no sync. */
@@ -67,7 +71,32 @@ export type FluxerState = {
   /** What to paste into the Orca automation's instructions (webhook path). */
   automationPrompt: string
   identity: IdentityState
+  owner: OwnerState
+  invite: InviteState
 }
+
+export type OwnerState = {
+  users: { id: string; name: string | null }[]
+  /** A pairing code is waiting for the installer's DM. */
+  claimPending: boolean
+  claimExpiresAt: number | null
+  /** The admin tools work only with at least one owner. */
+  adminTools: boolean
+}
+
+export type InviteState = {
+  /** Adds the bot to a server with the permissions it needs; null until the application id is known. */
+  url: string | null
+  permissions: string
+  applicationId: string | null
+  error: string | null
+}
+
+/** A fresh owner pairing code: DM it to the bot (in a channel others would see it). */
+export type OwnerClaim = { code: string; expiresAt: number }
+
+/** What `plugin.reset` removed. */
+export type ResetReport = { removed: string[] }
 
 /** Per server: did the nickname and avatar take? Read back with GET after every write. */
 export type IdentityGuild = {
@@ -99,7 +128,12 @@ export type IdentityState = {
 }
 
 /** What `POST /setup` can run: the panel's requests, plus approving an MCP sign-in. */
-export type SetupAction = keyof import('orca').PluginRequests | 'oauth.approve' | 'identity.avatar'
+export type SetupAction =
+  | keyof import('orca').PluginRequests
+  | 'oauth.approve'
+  | 'identity.avatar'
+  | 'owner.status'
+  | 'plugin.reset'
 
 /** The avatar file, so a setup command on another machine can save it for the manual step. */
 export type IdentityAvatar = { fileName: string; dataUri: string } | null
@@ -122,6 +156,8 @@ declare module 'orca' {
     'workspaces.list': { output: { workspaces: WorkspaceChoice[] } }
     /** Reads the Orca bot's name and avatar again and applies them on every Fluxer server. */
     'identity.sync': { output: FluxerState }
+    /** A one-time owner code, valid 10 minutes; the first person to DM it to the bot becomes owner. */
+    'owner.claim': { output: OwnerClaim }
   }
   interface PluginPanelEvents {
     'state.changed': FluxerState

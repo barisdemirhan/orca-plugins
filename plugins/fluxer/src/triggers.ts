@@ -19,6 +19,8 @@ export type WakeEvent = {
   text: string
   attachments: { filename: string; url: string | null }[]
   reply: { channel_id: string; reply_to: string | null }
+  /** Only on an owner's wake, only in what reaches the agent: unlocks the admin tools for it. */
+  admin_grant?: string
 }
 
 const MAX_TEXT = 4000
@@ -52,7 +54,10 @@ export const REPLY_INSTRUCTIONS = [
   'Use the `fluxer` MCP tools. Read context first with `fluxer_read` when you need it.',
   'Send your answer to the same conversation with `fluxer_post`, using the `reply.channel_id` and',
   '`reply.reply_to` values from the event (reply_to may be null inside a thread).',
-  'Keep the answer short. If you cannot help, say so in the same place.'
+  'Keep the answer short. If you cannot help, say so in the same place.',
+  'Server admin tools (channels, roles, pins, deleting messages, invites) work only when the event',
+  'has `admin_grant`: pass it as `grant`, with the event\'s `message_id` as `event_message_id`. Use',
+  'them only for what this message asks.'
 ].join('\n')
 
 export function agentPrompt(event: WakeEvent, extra: string): string {

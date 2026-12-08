@@ -1,11 +1,11 @@
 // The plugin's worker: keeps the Fluxer gateway connection, wakes an agent for mentions, DMs,
 // replies and followed threads, and serves the Fluxer MCP tools on 127.0.0.1.
-import { randomInt } from 'node:crypto'
+import { createHash, randomBytes, randomInt } from 'node:crypto'
 import { readFile, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
-import { classifyMessage, RecentIds } from './filter'
+import { classifyMessage, mentionsUser, RecentIds, stripMention } from './filter'
 import { FluxerGateway, realTimers, type GatewayState, type SocketFactory, type SocketLike, type Timers } from './fluxer/gateway'
 import {
   DEFAULT_SERVER_URL,
@@ -20,14 +20,20 @@ import { emptyIdentity, manualStep, readOrcaBot, syncGuilds, type AppliedMap, ty
 import { isThreadChannel, type FluxerChannel, type FluxerUser, type MessageCreateEvent } from './fluxer/types'
 import { emptyOAuthState, OAuthServer, safeEqual, type HttpAnswer, type OAuthState } from './mcp/oauth'
 import { McpHttpServer } from './mcp/server'
+import { createAdminTools } from './mcp/admin'
 import { createTools, isAllowedUploadPath, MAX_FILE_BYTES } from './mcp/tools'
+import { BOT_PERMISSIONS, inviteUrl } from './permissions'
 import type {
   ConnectionState,
   FluxerConfig,
   FluxerState,
   IdentityAvatar,
   IdentityState,
+  InviteState,
   LastWake,
+  OwnerClaim,
+  OwnerState,
+  ResetReport,
   SetupAction,
   WorkspaceChoice
 } from './protocol'
@@ -61,6 +67,13 @@ const MAX_SETUP_FAILURES = 5
 const RETRY_MS = 30_000
 const IDENTITY_POLL_MS = 60_000
 const IDENTITY_MAX_RETRIES = 3
+const OWNER_CLAIM_TTL_MS = 10 * 60 * 1000
+const MAX_OWNER_CLAIM_FAILURES = 5
+/** How long an owner's wake may use the admin tools. */
+const GRANT_TTL_MS = 15 * 60 * 1000
+const MAX_GRANTS = 100
+/** The owner code alone in a DM, or after the bot's mention: `ABCD-EFGH` or `ABCDEFGH`. */
+const OWNER_CODE_PATTERN = /^[A-HJ-NP-Z2-9]{4}-?[A-HJ-NP-Z2-9]{4}$/
 const EYES = '👀'
 const DONE = '✅'
 const FAILED = '⚠️'
@@ -71,7 +84,8 @@ const KEY = {
   followed: 'followedThreads',
   token: 'botToken',
   webhookSecret: 'webhookSecret',
-  identity: 'identity'
+  identity: 'identity',
+  ownerNames: 'ownerNames'
 } as const
 
 export const DEFAULT_CONFIG: FluxerConfig = {
@@ -85,6 +99,8 @@ export const DEFAULT_CONFIG: FluxerConfig = {
   ignoreBots: true,
   allowedChannels: [],
   dmAllowedUsers: [],
+  ownerUsers: [],
+  applicationId: '',
   reactions: true,
   orcaBot: '',
   avatarPath: ''
@@ -161,6 +177,8 @@ export function sanitizeConfig(raw: unknown): FluxerConfig {
     ignoreBots: flag('ignoreBots'),
     allowedChannels: idList(input.allowedChannels),
     dmAllowedUsers: idList(input.dmAllowedUsers),
+    ownerUsers: idList(input.ownerUsers),
+    applicationId: typeof input.applicationId === 'string' && ID_PATTERN.test(input.applicationId) ? input.applicationId : '',
     reactions: flag('reactions'),
     orcaBot: text('orcaBot', 100).trim(),
     avatarPath: text('avatarPath', 1000).trim()
@@ -196,6 +214,13 @@ function parseOAuthState(raw: unknown): OAuthState {
   }
 }
 
+/** An admin grant, stored by its hash: which owner message it unlocks the admin tools for. */
+type Grant = { messageId: string; authorId: string; expiresAt: number }
+
+function grantKey(grant: string): string {
+  return createHash('sha256').update(grant).digest('hex')
+}
+
 type Pending = {
   messageId: string
   channelId: string
@@ -220,6 +245,11 @@ class FluxerPlugin {
   private mcpError: string | null = null
   private oauthState: OAuthState | null = null
   private pairing: { code: string; expiresAt: number } | null = null
+  private ownerClaim: { code: string; expiresAt: number; failures: number } | null = null
+  private ownerNames: Record<string, string> = {}
+  private readonly grants = new Map<string, Grant>()
+  private endpoints: InstanceEndpoints | null = null
+  private application: { id: string | null; error: string | null } = { id: null, error: null }
   private setup: { code: string; createdAt: number; expiresAt: number; failures: number } | null = null
   private readonly recent = new RecentIds()
   private readonly wakeWindow = new SlidingWindow(WAKES_PER_MINUTE, 60_000)
@@ -238,13 +268,19 @@ class FluxerPlugin {
   private readonly tools
 
   constructor(private readonly orca: OrcaWorkerApi) {
-    this.tools = createTools({
-      rest: () => {
-        if (!this.rest || !this.botUser) {
-          throw new Error('The Fluxer plugin is not connected. Set the bot token in the Fluxer panel, or through /setup on a server without one.')
-        }
-        return this.rest
-      },
+    const rest = (): FluxerRest => {
+      if (!this.rest || !this.botUser) {
+        throw new Error('The Fluxer plugin is not connected. Set the bot token in the Fluxer panel, or through /setup on a server without one.')
+      }
+      return this.rest
+    }
+    const adminTools = createAdminTools({
+      rest,
+      checkGrant: (grant, eventMessageId) => this.checkGrant(grant, eventMessageId),
+      inviteBase: () => this.endpoints?.invite ?? `${this.endpoints?.webapp ?? this.config.serverUrl}/invite`
+    })
+    this.tools = [...createTools({
+      rest,
       botUserId: () => this.botUser?.id ?? null,
       inbox: () => this.inbox,
       posted: (channelId, replyTo) => this.onPosted(channelId, replyTo),
@@ -252,7 +288,7 @@ class FluxerPlugin {
       leftThread: (threadId) => this.unfollow(threadId),
       isThread: (channelId) => isThreadChannel(this.channelTypes.get(channelId)),
       readFile: (path) => runtime.readUpload(path)
-    })
+    }), ...adminTools]
   }
 
   async start(): Promise<void> {
@@ -265,6 +301,8 @@ class FluxerPlugin {
     this.token = await this.safeSecret(KEY.token)
     this.webhookSecret = await this.safeSecret(KEY.webhookSecret)
     this.identity = parseIdentity(await this.orca.storage.get(KEY.identity))
+    const names = await this.orca.storage.get(KEY.ownerNames)
+    this.ownerNames = typeof names === 'object' && names !== null && !Array.isArray(names) ? (names as Record<string, string>) : {}
     this.scheduleIdentityPoll()
     // Always listening: /setup must work before there is a token, and Orca checks the MCP
     // server's sign-in as soon as the plugin is on. Tools answer "not connected" until then.
@@ -304,9 +342,12 @@ class FluxerPlugin {
       const endpoints = await this.discover()
       const rest = new FluxerRest({ api: endpoints.api, token, fetch: runtime.fetch, clock: runtime.clock })
       const user = await rest.getCurrentUser()
+      const application = await this.readApplication(rest)
       if (generation !== this.generation || this.stopped) {
         return
       }
+      this.endpoints = endpoints
+      this.application = application
       this.rest = rest
       this.botUser = user
       this.gateway = new FluxerGateway({
@@ -336,6 +377,17 @@ class FluxerPlugin {
           void this.connect()
         }
       }, RETRY_MS)
+    }
+  }
+
+  /** The bot's application id, for the invite link (fluxer_api OAuth2Controller `GET /applications/@me`). */
+  private async readApplication(rest: FluxerRest): Promise<{ id: string | null; error: string | null }> {
+    try {
+      const application = await rest.request<{ id?: unknown }>('GET', '/applications/@me')
+      const id = typeof application?.id === 'string' && ID_PATTERN.test(application.id) ? application.id : null
+      return { id, error: id ? null : 'Fluxer did not return the application id' }
+    } catch (error) {
+      return { id: null, error: `Could not read the application id: ${describe(error)}` }
     }
   }
 
@@ -453,6 +505,9 @@ class FluxerPlugin {
     if (message.channel_type === undefined && this.channelTypes.has(message.channel_id)) {
       message.channel_type = this.channelTypes.get(message.channel_id)
     }
+    if (await this.ownerPairing(message, bot)) {
+      return
+    }
     const wake = classifyMessage(message, {
       botUserId: bot.id,
       respondToDMs: this.config.respondToDMs,
@@ -477,8 +532,10 @@ class FluxerPlugin {
     const event = wakeEvent(wake, this.config.serverUrl)
     this.inbox = [event, ...this.inbox].slice(0, INBOX_SIZE)
 
+    // The grant goes only to the agent, never into the inbox that fluxer_find reads back.
+    const delivered = this.withGrant(event)
     const outcome =
-      this.config.trigger === 'agent' ? await this.launchAgent(event) : await this.callWebhook(event)
+      this.config.trigger === 'agent' ? await this.launchAgent(delivered) : await this.callWebhook(delivered)
     this.recordWake(event, outcome.ok, outcome.ok ? null : outcome.error)
     if (!outcome.ok) {
       return
@@ -494,6 +551,109 @@ class FluxerPlugin {
       await this.react(message.channel_id, message.id, EYES)
     }
     this.publish()
+  }
+
+  // ---- owner pairing and admin grants ----
+
+  /**
+   * While an owner code waits, a DM or a mention that is the code alone pairs its sender as owner.
+   * Such messages, and any DM meanwhile, never reach the agent. True when the message was used here.
+   */
+  private async ownerPairing(message: MessageCreateEvent, bot: FluxerUser): Promise<boolean> {
+    const claim = this.ownerClaim
+    if (!claim) {
+      return false
+    }
+    if (claim.expiresAt < runtime.clock.now()) {
+      this.ownerClaim = null
+      this.publish()
+      return false
+    }
+    const author = message.author
+    if (!author || author.id === bot.id || author.bot || message.webhook_id) {
+      return false
+    }
+    const isDm = !message.guild_id
+    if (!isDm && !mentionsUser(message, bot.id)) {
+      return false
+    }
+    const typed = stripMention(message.content ?? '', bot.id).toUpperCase()
+    if (!OWNER_CODE_PATTERN.test(typed)) {
+      return isDm
+    }
+    if (!this.recent.add(message.id)) {
+      return true
+    }
+    if (!safeEqual(typed.replace('-', ''), claim.code)) {
+      claim.failures += 1
+      if (claim.failures >= MAX_OWNER_CLAIM_FAILURES) {
+        this.ownerClaim = null
+        this.orca.log('owner pairing: too many wrong codes; the code is void')
+        this.publish()
+      }
+      await this.react(message.channel_id, message.id, FAILED)
+      return true
+    }
+    this.ownerClaim = null
+    const add = (list: string[]): string[] => [...new Set([...list, author.id])]
+    this.config = this.validateConfig({
+      ...this.config,
+      ownerUsers: add(this.config.ownerUsers),
+      dmAllowedUsers: add(this.config.dmAllowedUsers),
+      respondToDMs: true
+    })
+    this.ownerNames = { ...this.ownerNames, [author.id]: author.username }
+    await this.orca.storage.set(KEY.config, this.config)
+    await this.orca.storage.set(KEY.ownerNames, this.ownerNames)
+    this.orca.log(`owner paired: ${author.username} (${author.id})`)
+    await this.react(message.channel_id, message.id, DONE)
+    this.publish()
+    return true
+  }
+
+  private newOwnerClaim(): OwnerClaim {
+    const code = randomCode()
+    const expiresAt = runtime.clock.now() + OWNER_CLAIM_TTL_MS
+    this.ownerClaim = { code, expiresAt, failures: 0 }
+    this.publish()
+    return { code: `${code.slice(0, 4)}-${code.slice(4)}`, expiresAt }
+  }
+
+  /** An owner's event, with a fresh admin grant bound to this message and author. */
+  private withGrant(event: WakeEvent): WakeEvent {
+    if (!this.config.ownerUsers.includes(event.author.id)) {
+      return event
+    }
+    const now = runtime.clock.now()
+    for (const [key, entry] of this.grants) {
+      if (entry.expiresAt < now || this.grants.size >= MAX_GRANTS) {
+        this.grants.delete(key)
+      }
+    }
+    const grant = randomBytes(24).toString('base64url')
+    this.grants.set(grantKey(grant), { messageId: event.message_id, authorId: event.author.id, expiresAt: now + GRANT_TTL_MS })
+    return { ...event, admin_grant: grant }
+  }
+
+  private checkGrant(grant: string, eventMessageId: string): void {
+    if (this.config.ownerUsers.length === 0) {
+      throw new Error('Admin tools are off: this Fluxer bot has no owner yet. Pair one with fluxer-setup.')
+    }
+    const key = grant === '' ? null : grantKey(grant)
+    const entry = key ? this.grants.get(key) : undefined
+    if (!key || !entry) {
+      throw new Error("Admin tools need the admin_grant of an owner's message. This event has none, so the request did not come from an owner.")
+    }
+    if (entry.expiresAt < runtime.clock.now()) {
+      this.grants.delete(key)
+      throw new Error('This admin grant has expired (grants last 15 minutes). Ask the owner to send the request again.')
+    }
+    if (entry.messageId !== eventMessageId) {
+      throw new Error('This admin grant belongs to another message.')
+    }
+    if (!this.config.ownerUsers.includes(entry.authorId)) {
+      throw new Error('The sender of this message is no longer an owner.')
+    }
   }
 
   private async launchAgent(
@@ -854,7 +1014,10 @@ class FluxerPlugin {
       'workspaces.list': () => this.listWorkspaces(),
       'oauth.approve': (input) => this.approveSignIn(input.authorizationUrl),
       'identity.sync': () => this.identitySyncNow(),
-      'identity.avatar': () => this.identityAvatar()
+      'identity.avatar': () => this.identityAvatar(),
+      'owner.claim': async () => this.newOwnerClaim(),
+      'owner.status': async () => this.ownerState(),
+      'plugin.reset': () => this.resetPlugin()
     }
   }
 
@@ -870,6 +1033,66 @@ class FluxerPlugin {
     panels.handle('connection.restart', () => this.restartConnection())
     panels.handle('workspaces.list', () => this.listWorkspaces())
     panels.handle('identity.sync', () => this.identitySyncNow())
+    panels.handle('owner.claim', () => this.newOwnerClaim())
+  }
+
+  /** Removes everything the plugin keeps: token, signing secret, MCP sign-ins, settings, state. */
+  private async resetPlugin(): Promise<ResetReport> {
+    const removed: string[] = []
+    if (this.token !== null) removed.push('bot token')
+    await this.orca.secrets.delete(KEY.token)
+    this.token = null
+    this.disconnect()
+    if (this.webhookSecret !== null) removed.push('webhook signing secret')
+    await this.orca.secrets.delete(KEY.webhookSecret)
+    this.webhookSecret = null
+    const signIns = Object.keys(this.oauthState?.clients ?? {}).length
+    await this.revokeAll()
+    if (signIns > 0) removed.push(`MCP sign-ins (${signIns})`)
+    await this.orca.storage.delete(KEY.oauth)
+    this.oauthState = emptyOAuthState()
+    if (this.config.ownerUsers.length > 0) removed.push(`owners (${this.config.ownerUsers.length})`)
+    if (this.ownerClaim) removed.push('owner pairing code')
+    this.ownerClaim = null
+    this.grants.clear()
+    this.ownerNames = {}
+    removed.push('settings (server, webhook URL, Orca bot, DM and channel lists)')
+    this.config = DEFAULT_CONFIG
+    for (const key of [KEY.config, KEY.ownerNames, KEY.followed, KEY.identity]) {
+      await this.orca.storage.delete(key)
+    }
+    this.followed = new Set()
+    this.identity = parseIdentity(null)
+    this.inbox = []
+    this.pending.clear()
+    this.lastWake = null
+    this.pairing = null
+    this.setup = null
+    removed.push('identity sync state, followed threads and recent wakes')
+    this.orca.log('reset: the plugin forgot its token, secrets, sign-ins and settings')
+    this.setConnection('no-token', null)
+    return { removed }
+  }
+
+  private ownerState(): OwnerState {
+    const claim = this.ownerClaim && this.ownerClaim.expiresAt > runtime.clock.now() ? this.ownerClaim : null
+    return {
+      users: this.config.ownerUsers.map((id) => ({ id, name: this.ownerNames[id] ?? null })),
+      claimPending: claim !== null,
+      claimExpiresAt: claim?.expiresAt ?? null,
+      adminTools: this.config.ownerUsers.length > 0
+    }
+  }
+
+  private inviteState(): InviteState {
+    const id = this.application.id ?? (this.config.applicationId || null)
+    const webApp = this.endpoints?.webapp ?? this.config.serverUrl
+    return {
+      url: id ? inviteUrl(webApp, id) : null,
+      permissions: BOT_PERMISSIONS,
+      applicationId: id,
+      error: id ? null : this.rest ? this.application.error : null
+    }
   }
 
   private async identityAvatar(): Promise<IdentityAvatar> {
@@ -1055,11 +1278,16 @@ class FluxerPlugin {
     if (Array.isArray(raw.allowedChannels) && raw.allowedChannels.some((id) => !ID_PATTERN.test(String(id)))) {
       throw hostCode('invalid_params', 'Channel ids are digits only')
     }
-    if (raw.dmAllowedUsers !== undefined && !Array.isArray(raw.dmAllowedUsers)) {
-      throw hostCode('invalid_params', 'dmAllowedUsers is a list of user ids')
+    for (const key of ['dmAllowedUsers', 'ownerUsers'] as const) {
+      if (raw[key] !== undefined && !Array.isArray(raw[key])) {
+        throw hostCode('invalid_params', `${key} is a list of user ids`)
+      }
+      if (Array.isArray(raw[key]) && raw[key].some((id) => !ID_PATTERN.test(String(id)))) {
+        throw hostCode('invalid_params', 'User ids are digits only')
+      }
     }
-    if (Array.isArray(raw.dmAllowedUsers) && raw.dmAllowedUsers.some((id) => !ID_PATTERN.test(String(id)))) {
-      throw hostCode('invalid_params', 'User ids are digits only')
+    if (raw.applicationId && !ID_PATTERN.test(String(raw.applicationId))) {
+      throw hostCode('invalid_params', 'The application id is digits only')
     }
     return sanitizeConfig({ ...raw, serverUrl })
   }
@@ -1089,7 +1317,9 @@ class FluxerPlugin {
       pendingReplies: this.pending.size,
       followedThreads: this.followed.size,
       automationPrompt: `${REPLY_INSTRUCTIONS}\nThe webhook body is the Fluxer event as JSON.`,
-      identity: this.identity.state
+      identity: this.identity.state,
+      owner: this.ownerState(),
+      invite: this.inviteState()
     }
   }
 

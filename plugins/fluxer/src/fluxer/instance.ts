@@ -8,6 +8,20 @@ export type InstanceEndpoints = {
   api: string
   /** Gateway base, e.g. `wss://gateway.fluxer.com`. */
   gateway: string
+  /** The web app, where `/oauth2/authorize` adds a bot to a server; absent: the server address. */
+  webapp?: string
+  /** Where invite codes open, e.g. `https://fluxer.example/invite`. */
+  invite?: string
+}
+
+function httpUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  try {
+    const url = new URL(value)
+    return url.protocol === 'https:' || url.protocol === 'http:' ? value.replace(/\/+$/, '') : undefined
+  } catch {
+    return undefined
+  }
 }
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
@@ -57,7 +71,12 @@ export function parseDiscovery(raw: unknown): InstanceEndpoints {
   if (gatewayUrl.protocol !== 'wss:' && gatewayUrl.protocol !== 'ws:') {
     throw new Error('Instance gateway is not a WebSocket URL')
   }
-  return { api: normalizeApiOrigin(api), gateway: gateway.replace(/\/+$/, '') }
+  const endpointsOut: InstanceEndpoints = { api: normalizeApiOrigin(api), gateway: gateway.replace(/\/+$/, '') }
+  const webapp = httpUrl(record.webapp)
+  const invite = httpUrl(record.invite)
+  if (webapp) endpointsOut.webapp = webapp
+  if (invite) endpointsOut.invite = invite
+  return endpointsOut
 }
 
 export async function discoverInstance(
