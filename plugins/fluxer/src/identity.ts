@@ -157,8 +157,24 @@ export async function readOrcaBot(botsDir: string, wanted: string, avatarPath: s
 type GuildSummary = { id: string; name?: string }
 type MemberSummary = { nick?: string | null; avatar?: string | null }
 
+/**
+ * Fluxer allows 25 avatar changes per 30 minutes per server. An avatar whose write could not be
+ * verified is sent again on later syncs, but at most this many times per window, so reconnects
+ * never use up the server's avatar limit; the manual sync is not held back.
+ */
+export const AVATAR_WINDOW_MS = 30 * 60 * 1000
+export const AVATAR_UNVERIFIED_TRIES = 3
+
 /** What was last written and verified per server, so an avatar is only sent again when it changed. */
-export type AppliedMap = Record<string, { nick: string | null; avatarSha: string | null }>
+export type AppliedMap = Record<
+  string,
+  {
+    nick: string | null
+    avatarSha: string | null
+    /** When an avatar with this sha was sent without Fluxer showing it (unverified). */
+    avatarTries?: { sha: string; at: number[] }
+  }
+>
 
 export type SyncOutcome = {
   guilds: IdentityGuild[]
@@ -181,7 +197,8 @@ export async function syncGuilds(
   previous: AppliedMap,
   previousGuilds: IdentityGuild[],
   /** Read each member first and resend the nickname when Fluxer's differs (the manual command). */
-  verify = false
+  verify = false,
+  now = Date.now()
 ): Promise<SyncOutcome> {
   const guilds = (await rest.request<GuildSummary[]>('GET', '/users/@me/guilds')).slice(0, MAX_GUILDS)
   const nick = identity.name.slice(0, NICK_MAX)
@@ -209,9 +226,14 @@ export async function syncGuilds(
     // A dropped avatar (per-server profiles off) is recorded too, so it is not resent on every
     // reconnect; the manual command tries it again.
     const retryDropped = verify && earlier !== undefined && earlier.avatar !== 'applied' && earlier.avatar !== 'none'
-    if (identity.avatar && (before?.avatarSha !== identity.avatar.sha || retryDropped)) {
+    const tries = identity.avatar && before?.avatarTries?.sha === identity.avatar.sha
+      ? before.avatarTries.at.filter((at) => now - at < AVATAR_WINDOW_MS)
+      : []
+    const held = !verify && tries.length >= AVATAR_UNVERIFIED_TRIES
+    if (identity.avatar && !held && (before?.avatarSha !== identity.avatar.sha || retryDropped)) {
       body.avatar = identity.avatar.dataUri
     }
+    const unverifiedTry = () => ({ sha: identity.avatar!.sha, at: [...tries, now] })
     const result: IdentityGuild = {
       guildId: guild.id,
       guildName: typeof guild.name === 'string' ? guild.name : guild.id,
@@ -235,19 +257,22 @@ export async function syncGuilds(
     try {
       const old = current ?? await rest.request<MemberSummary>('GET', path)
       await rest.request('PATCH', path, { body })
-      let now: MemberSummary
+      let after: MemberSummary
       try {
-        now = await rest.request<MemberSummary>('GET', path)
+        after = await rest.request<MemberSummary>('GET', path)
       } catch (error) {
         result.nick = 'nick' in body ? 'unverified' : result.nick
         result.avatar = 'avatar' in body ? 'unverified' : result.avatar
         result.detail = `Written, but reading it back failed: ${errorText(error)}`
+        if ('avatar' in body) {
+          applied[guild.id] = { ...applied[guild.id]!, avatarTries: unverifiedTry() }
+        }
         results.push(result)
         continue
       }
       const record = { ...applied[guild.id]! }
       if ('nick' in body) {
-        if (now.nick === nick) {
+        if (after.nick === nick) {
           result.nick = 'applied'
           record.nick = nick
         } else {
@@ -255,15 +280,17 @@ export async function syncGuilds(
         }
       }
       if ('avatar' in body) {
-        if (now.avatar && now.avatar !== old.avatar) {
+        delete record.avatarTries
+        if (after.avatar && after.avatar !== old.avatar) {
           result.avatar = 'applied'
           record.avatarSha = identity.avatar!.sha
-        } else if (!now.avatar) {
+        } else if (!after.avatar) {
           result.avatar = 'feature-off'
           record.avatarSha = identity.avatar!.sha
         } else {
           result.avatar = 'unverified'
           result.detail = 'The server avatar did not change; Fluxer may have kept the old one'
+          record.avatarTries = unverifiedTry()
         }
       }
       applied[guild.id] = record

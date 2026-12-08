@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterEach, assert, describe, test } from 'orca/testing'
 import type { FetchLike } from './fluxer/instance'
 import { FluxerRest } from './fluxer/rest'
-import { readOrcaBot, syncGuilds, type AppliedMap } from './identity'
+import { AVATAR_UNVERIFIED_TRIES, AVATAR_WINDOW_MS, readOrcaBot, syncGuilds, type AppliedMap } from './identity'
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4])
 const PNG2 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 9, 9, 9])
@@ -36,8 +36,8 @@ type Member = { nick: string | null; avatar: string | null }
  * A Fluxer with servers that behave like the real one: a server without CHANGE_NICKNAME or
  * without per-server profiles answers 200 and drops the field.
  */
-function fakeFluxer(guilds: { id: string; name: string; nickAllowed: boolean; avatarAllowed: boolean }[]) {
-  const members = new Map<string, Member>(guilds.map((guild) => [guild.id, { nick: null, avatar: null }]))
+function fakeFluxer(guilds: { id: string; name: string; nickAllowed: boolean; avatarAllowed: boolean; avatar?: string }[]) {
+  const members = new Map<string, Member>(guilds.map((guild) => [guild.id, { nick: null, avatar: guild.avatar ?? null }]))
   const patches: { guild: string; body: Record<string, unknown> }[] = []
   let failNextGet: string | null = null
   let rateLimited = false
@@ -164,6 +164,30 @@ describe('syncGuilds', () => {
     const changed = await syncGuilds(fluxer.rest, await readOrcaBot(dir, 'hoshi', ''), first.applied, first.guilds)
     assert.deepEqual(Object.keys(fluxer.patches[1]!.body), ['avatar'])
     assert.equal(changed.guilds[0]!.avatar, 'applied')
+  })
+
+  test('an unverified avatar is resent at most 3 times per 30 minutes by automatic syncs; the manual sync still tries', async () => {
+    const dir = await botsDir({ hoshi: { json: { name: 'Hoshi', avatar: 'upload:a' }, avatar: PNG } })
+    const bot = await readOrcaBot(dir, 'hoshi', '')
+    // Fluxer keeps the old server avatar whatever is sent: every write reads back as unverified.
+    const fluxer = fakeFluxer([{ id: '1', name: 'Sticky', nickAllowed: true, avatarAllowed: false, avatar: 'old-hash' }])
+    const avatarWrites = () => fluxer.patches.filter((patch) => 'avatar' in patch.body).length
+    let outcome = await syncGuilds(fluxer.rest, bot, {}, [], false, 0)
+    assert.equal(outcome.guilds[0]!.avatar, 'unverified')
+    for (let minute = 1; minute <= 10; minute += 1) {
+      // Reconnects: each one runs an automatic sync.
+      outcome = await syncGuilds(fluxer.rest, bot, outcome.applied, outcome.guilds, false, minute * 60_000)
+    }
+    assert.equal(avatarWrites(), AVATAR_UNVERIFIED_TRIES)
+    assert.equal(outcome.guilds[0]!.avatar, 'unverified')
+
+    // The manual sync is the owner asking; it is not held back.
+    outcome = await syncGuilds(fluxer.rest, bot, outcome.applied, outcome.guilds, true, 11 * 60_000)
+    assert.equal(avatarWrites(), AVATAR_UNVERIFIED_TRIES + 1)
+
+    // Once the first tries are older than 30 minutes, automatic syncs may try again.
+    outcome = await syncGuilds(fluxer.rest, bot, outcome.applied, outcome.guilds, false, AVATAR_WINDOW_MS + 2 * 60_000)
+    assert.equal(avatarWrites(), AVATAR_UNVERIFIED_TRIES + 2)
   })
 
   test('a failed read-back is "unverified", and 429 hands back the wait instead of looping', async () => {
