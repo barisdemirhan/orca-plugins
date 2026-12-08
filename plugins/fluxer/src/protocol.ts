@@ -62,6 +62,9 @@ export type FluxerState = {
   automationPrompt: string
 }
 
+/** What `POST /setup` can run: the panel's requests, plus approving an MCP sign-in. */
+export type SetupAction = keyof import('orca').PluginRequests | 'oauth.approve'
+
 export type WorkspaceChoice = { id: string; name: string; project: string | null }
 
 declare module 'orca' {

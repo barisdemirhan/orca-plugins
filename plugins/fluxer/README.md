@@ -12,6 +12,7 @@ Eklenti bir katalogdan ya da klasörden kurulur:
 
 - **Katalogdan:** Ayarlar → Eklentiler → ⋯ → **Katalog kaynakları…** altına kataloğun Git adresini ekleyin, ardından listeden **Fluxer**'ı kurun. Katalog adresi `https://github.com/barisdemirhan/orca-plugins.git`, dal `main`'dir (CLI'dan: `orca plugin catalog add barisdemirhan/orca-plugins`).
 - **Klasörden (geliştirme):** `orca plugin dev load <klasör>`
+- **Penceresiz bir Orca sunucusunda (`orca serve`):** masaüstü uygulaması uzak sunucudaki eklentinin panelini göstermez. Kurulum [Uzak sunucuda kurulum](#uzak-sunucuda-kurulum) bölümündeki kabuk komutlarıyla yapılır.
 
 Kurulumda Orca şu izinleri ister:
 
@@ -56,10 +57,10 @@ Seçenek olarak düşünülen "token dosyası" yolu reddedildi. O yolda token di
 
 Manifest, `contributes.mcpServers` içinde `fluxer` adlı sunucuyu bildirir. Orca bu sunucuyu MCP listesine ekler. Varsayılan olarak sunucu bütün çalışma alanlarında açıktır.
 
-1. Panelde bir bot token'ı kaydedin; MCP sunucusu o zaman başlar.
+1. Panelde bir bot token'ı kaydedin. MCP sunucusu eklenti açılınca başlar, ama araçlar token olmadan "bağlı değil" yanıtı verir.
 2. İsterseniz Ayarlar → MCP sunucuları'nda `fluxer` sunucusunu belirli ajanlar ya da çalışma alanları için kapatın.
 3. **Orca botları için:** sunucuyu bir botun kullanması için o botun ayarlarında **Bot ayarları → Araçlar → host MCP sunucuları** anahtarını açın. Bu anahtar varsayılan olarak kapalıdır ve yalnız kullanıcı açabilir. Açıldığında hem bot sohbetleri hem de botun otomasyonları `fluxer_*` araçlarını alır. Bot, uyandırılmadan da (kendi sohbetinden ya da bir zamanlanmış otomasyondan) Fluxer'a yazabilir.
-4. Bir ajan ilk kez bağlandığında tarayıcıda bir giriş sayfası açılır. Panelde **Eşleştirme kodu oluştur**'a basın ve kodu bu sayfaya girin.
+4. **İlk bağlantı:** MCP istemcisi ajan değil Orca'dır. Orca sunucunun giriş istediğini görür ve sunucuyu Ayarlar → MCP sunucuları'nda **Oturum aç** ile işaretler. **Oturum aç**'a bastığınızda tarayıcıda eklentinin giriş sayfası açılır. Panelde **Eşleştirme kodu oluştur**'a basın, kodu bu sayfaya girin ve **Allow** deyin. Orca token'ı kendi tutar; ajanlara ve botlara yalnız Orca'nın aktarma adresi gider. Tarayıcısı olmayan bir sunucuda bu adım için [Uzak sunucuda kurulum](#uzak-sunucuda-kurulum) bölümüne bakın.
 
 Araçlar:
 
@@ -73,6 +74,99 @@ Araçlar:
 | `fluxer_leave_thread` | Bir konudan ayrılır. Bot o konudaki mesajlarla artık uyanmaz. |
 
 39271 numaralı port başka bir uygulama tarafından kullanılıyorsa panel bunu hata olarak gösterir. Manifestteki adres sabit olduğundan port ayarlanamaz.
+
+## Uzak sunucuda kurulum
+
+Orca masaüstü uygulaması, bağlı olduğu uzak bir Orca sunucusundaki (`orca serve`) eklentilerin panelini göstermez. Bu sınır Orca'dadır, ayrıntısı [docs/upstream-issue-draft.md](docs/upstream-issue-draft.md) dosyasında. Bu yüzden eklenti, MCP sunucusuyla aynı loopback adresinde bir **kurulum ucu** sunar: `POST http://127.0.0.1:39271/setup`.
+
+- Uç, panelin yaptığı her işi yapar: `state.get`, `config.save`, `token.set`, `token.clear`, `webhookSecret.set`, `pairing.new`, `mcp.revokeAll`, `connection.restart`, `workspaces.list`. Buna ek olarak `oauth.approve` ile Orca'nın MCP girişini tarayıcı olmadan onaylar.
+- Uç yalnız `127.0.0.1` üzerinde, yalnız loopback `Host`/`Origin` başlıklı ve `Content-Type: application/json` olan istekleri kabul eder. Bu yüzden bir web sayfası ona istek gönderemez.
+- Her istek bir **kurulum kodu** ister. Kodu `POST /setup/code` üretir. Kod HTTP yanıtında dönmez, yalnız eklentinin günlüğüne yazılır. Günlüğü `orca plugin logs` ile yalnız Orca sunucusunun yöneticisi okur. Kod 10 dakika geçerlidir ve 5 hatalı denemeden sonra geçersiz olur.
+- Token ve imza sırrı istek gövdesinde gider, komut satırı argümanında değil. Eklenti bunları yalnız Orca eklenti sırlarına (`secrets.set`, işletim sisteminin anahtar deposu) yazar. Hiçbir yanıtta, hata iletisinde ya da günlükte yer almazlar. Sunucuda anahtar deposu yoksa (`secrets.protection` = `unavailable`) eklenti kaydetmeyi reddeder.
+
+Aşağıdaki adımlar uzak sunucunun kabuğunda çalışır (örneğin `ssh sunucu`). Komutlar bash içindir. Sır değerleri hiçbir komutta yer almaz: gizli `read -s` ile kabuk değişkenine okunur, kabuğun yerleşik `printf` komutuyla JSON'a yazılır ve borudan `curl --data-binary @-` ile gönderilir. Böylece değer ne bir sürecin argümanlarında (`ps`) ne kabuk geçmişinde ne de diskte görünür.
+
+**1. Eklentiyi kurun ya da güncelleyin.** Eklenti anahtarını `orca plugin list` gösterir (katalogdan kurulduysa `barisdemirhan.fluxer`).
+
+```bash
+orca plugin update barisdemirhan.fluxer   # ilk kurulum: orca plugin install ... (katalog)
+orca plugin list                          # Fluxer: enabled, 0.2.0
+```
+
+Güncellemeden sonra kurulum ucu yanıt vermezse eklentiyi kapatıp açın: `orca plugin disable barisdemirhan.fluxer`, ardından `orca plugin enable barisdemirhan.fluxer`.
+
+**2. Yardımcıyı tanımlayın ve kurulum kodunu alın.**
+
+```bash
+fluxer_setup() {  # $1: eylem, $2: girdi JSON'u (isteğe bağlı)
+  printf '{"code":"%s","action":"%s","input":%s}' "$FLUXER_SETUP_CODE" "$1" "${2:-null}" |
+    curl -sS -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:39271/setup
+  echo
+}
+curl -sS -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:39271/setup/code; echo
+orca plugin logs barisdemirhan.fluxer | grep 'Setup code' | tail -n 1
+read -rp 'Kurulum kodu: ' FLUXER_SETUP_CODE
+```
+
+**3. Sunucu adresi.**
+
+```bash
+fluxer_setup config.save '{"serverUrl":"https://fluxer.example.com"}'
+```
+
+**4. Bot token'ı (gizli giriş).**
+
+```bash
+read -rsp 'Bot token: ' FLUXER_T; echo
+fluxer_setup token.set "{\"token\":\"$FLUXER_T\"}"; unset FLUXER_T
+```
+
+**5. Tetikleme yolu.** İkisinden birini seçin.
+
+- `webhook.call` (Orca bot otomasyonu): adresi ve imza sırrını gizli girin.
+
+  ```bash
+  read -rsp 'Otomasyon webhook URL: ' FLUXER_W; echo
+  fluxer_setup config.save "{\"trigger\":\"webhook\",\"webhookUrl\":\"$FLUXER_W\"}"; unset FLUXER_W
+  read -rsp 'İmza sırrı (whsec_…): ' FLUXER_S; echo
+  fluxer_setup webhookSecret.set "{\"secret\":\"$FLUXER_S\"}"; unset FLUXER_S
+  ```
+
+  Otomasyon talimatlarına eklenecek metin `fluxer_setup state.get` yanıtındaki `automationPrompt` alanındadır.
+
+- `agent.launch` (bu sunucuda ajan başlat): çalışma alanını listeleyip seçin.
+
+  ```bash
+  fluxer_setup workspaces.list
+  fluxer_setup config.save '{"trigger":"agent","workspaceId":"<id>","agent":"claude"}'
+  ```
+
+**6. Bağlantı durumu.**
+
+```bash
+fluxer_setup state.get   # connection.state "ready" ve connection.bot, mcp.listening true olmalı
+```
+
+`jq` kuruluysa `fluxer_setup state.get | jq '{connection, hasToken, hasWebhookSecret, mcp}'` daha okunaklıdır. Bağlantıyı yeniden başlatmak için `fluxer_setup connection.restart` komutunu kullanın.
+
+**7. MCP girişi (ilk bağlantı).** MCP istemcisi Orca'dır. Orca girişi bir kez yapar ve token'ı kendi tutar; botlar ve ajanlar yalnız Orca'nın aktarma adresini alır. Uzak sunucuda tarayıcı olmadığı için giriş, masaüstü uygulamasının **yapıştırma** yoluyla tamamlanır:
+
+1. Masaüstünde uzak sunucuya bağlıyken Ayarlar → MCP sunucuları → `fluxer` → **Oturum aç**'a basın. Uzak bir hedefte Orca dönüş adresini yapıştırmanızı ister.
+2. Tarayıcıda `http://127.0.0.1:39271/oauth/authorize?...` adresi açılır. Bu adres uzak sunucunun loopback'idir, bu bilgisayardan açılmaz. Sayfa hata verse de **adres çubuğundaki tam adresi kopyalayın.**
+3. Sunucu kabuğunda girişi onaylayın:
+
+   ```bash
+   read -rp 'Giriş adresi: ' FLUXER_AUTH_URL
+   fluxer_setup oauth.approve "{\"authorizationUrl\":\"$FLUXER_AUTH_URL\"}"; unset FLUXER_AUTH_URL
+   ```
+
+4. Yanıttaki `redirect` adresini (`http://127.0.0.1:…/callback?code=…&state=…&iss=…`) masaüstündeki giriş penceresine yapıştırın. Kod 2 dakika geçerlidir, tek kullanımlıktır ve Orca'nın PKCE doğrulayıcısı olmadan işe yaramaz.
+
+Alternatif: Mac'te 39271 portu boşsa (bu Mac'te Fluxer eklentisi çalışmıyorsa) `ssh -N -L 39271:127.0.0.1:39271 sunucu` ile bir tünel açın. Tarayıcı bu durumda eklentinin giriş sayfasını gösterir. Eşleştirme kodunu `fluxer_setup pairing.new` yanıtındaki `mcp.pairingCode` alanından alın, **Allow** deyin ve tarayıcının vardığı adresi giriş penceresine yapıştırın.
+
+**8. Bir botun ilk MCP bağlantısı.** Masaüstünde Bot ayarları → Araçlar → **host MCP sunucuları** anahtarını açın. Bu anahtarı yalnız kullanıcı açabilir. Botun bir sonraki sohbeti ya da otomasyonu `fluxer_*` araçlarını Orca'nın aktarma adresi üzerinden alır. Bot ayrıca bir giriş yapmaz. Denemek için bota "fluxer_find ile son uyandırmaları listele" yazın.
+
+Kurulum bitince `unset FLUXER_SETUP_CODE` çalıştırın. Kod 10 dakika sonra zaten geçersiz olur.
 
 ## Tetikleme yolları
 
@@ -163,7 +257,8 @@ Testler gerçek bir Fluxer sunucusuna bağlanmaz ve gerçek token kullanmaz.
 ## Bilinen sınırlar
 
 - MCP portu 39271 sabittir; çakışırsa sunucu başlamaz.
-- MCP sunucusunun OAuth akışı (eşleştirme kodlu giriş) canlı bir Orca'da denenmedi; yalnız testlerde gerçek HTTP üzerinden doğrulandı.
+- MCP sunucusunun OAuth akışı (eşleştirme kodlu giriş ve `oauth.approve`) canlı bir Orca'da denenmedi; yalnız testlerde gerçek HTTP üzerinden doğrulandı.
+- Uzak bir Orca sunucusunda panel görünmez; kurulum `/setup` ucuyla yapılır. Kurulum kodu eklenti günlüğüne yazılır, bu yüzden Orca sunucusunun günlüklerini okuyabilen herkes 10 dakika içinde onu kullanabilir.
 - `webhook.call` yolunda mesaj gövdeleri 7 gün Orca Cloud'da kalır.
 - Botların eklenti araçlarını alması için her botta host MCP sunucuları anahtarı elle açılmalı.
 - Bir Orca botuna bulut olmadan mesaj iletmek için Orca'da yeni bir API gerekir: [docs/upstream-issue-draft.md](docs/upstream-issue-draft.md).

@@ -188,6 +188,34 @@ export class OAuthServer {
       return { status: 400, html: this.page(form, message) }
     }
     this.failedPairings = 0
+    return { status: 302, headers: { location: this.grant(checked, state) } }
+  }
+
+  /**
+   * Approves an authorization request without the sign-in page, for a host with no browser: the
+   * caller already proved itself (the setup code), so no pairing code is asked. Takes the
+   * authorization address the browser was sent to and answers the address it would have landed on.
+   */
+  async approve(authorizationUrl: string): Promise<{ redirect: string } | { error: string }> {
+    let query: URLSearchParams
+    try {
+      const url = new URL(authorizationUrl.trim())
+      if (url.pathname !== '/oauth/authorize') {
+        return { error: 'That is not a Fluxer sign-in address (it should end in /oauth/authorize?...).' }
+      }
+      query = url.searchParams
+    } catch {
+      return { error: 'Paste the whole sign-in address, starting with http://127.0.0.1.' }
+    }
+    const checked = await this.checkAuthorizeRequest(query)
+    if ('error' in checked) {
+      return { error: checked.message }
+    }
+    return { redirect: this.grant(checked, query.get('state')) }
+  }
+
+  /** Issues a one-time authorization code and builds the return address carrying it. */
+  private grant(checked: { clientId: string; redirectUri: string; challenge: string }, state: string | null): string {
     const code = randomToken()
     this.codes.set(digest(code), {
       clientId: checked.clientId,
@@ -195,10 +223,11 @@ export class OAuthServer {
       challenge: checked.challenge,
       expiresAt: this.options.now() + CODE_TTL_MS
     })
+    const redirect = new URL(checked.redirectUri)
     redirect.searchParams.set('code', code)
     if (state) redirect.searchParams.set('state', state)
     redirect.searchParams.set('iss', this.options.issuer)
-    return { status: 302, headers: { location: redirect.toString() } }
+    return redirect.toString()
   }
 
   /** A new pairing code was made: wrong-code lockout starts over. */
@@ -236,14 +265,15 @@ export class OAuthServer {
   private async checkAuthorizeRequest(
     params: URLSearchParams
   ): Promise<
-    { clientId: string; redirectUri: string; challenge: string } | { error: HttpAnswer }
+    { clientId: string; redirectUri: string; challenge: string } | { error: HttpAnswer; message: string }
   > {
+    const refuse = (message: string) => ({ error: { status: 400, html: this.errorPage(message) }, message })
     const clientId = params.get('client_id') ?? ''
     const redirectUri = params.get('redirect_uri') ?? ''
     const state = await this.options.store.load()
     const client = state.clients[clientId]
     if (!client || !client.redirectUris.includes(redirectUri)) {
-      return { error: { status: 400, html: this.errorPage('Unknown client or redirect address.') } }
+      return refuse('Unknown client or redirect address.')
     }
     const challenge = params.get('code_challenge') ?? ''
     if (
@@ -251,11 +281,11 @@ export class OAuthServer {
       params.get('code_challenge_method') !== 'S256' ||
       !/^[A-Za-z0-9_-]{43,128}$/.test(challenge)
     ) {
-      return { error: { status: 400, html: this.errorPage('PKCE S256 and response_type=code are required.') } }
+      return refuse('PKCE S256 and response_type=code are required.')
     }
     const resource = params.get('resource')
     if (resource && resource !== this.options.resource) {
-      return { error: { status: 400, html: this.errorPage('Unknown resource.') } }
+      return refuse('Unknown resource.')
     }
     return { clientId, redirectUri, challenge }
   }

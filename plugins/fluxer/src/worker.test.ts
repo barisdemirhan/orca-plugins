@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto'
+import { createHash, createHmac } from 'node:crypto'
 import { afterEach, assert, describe, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { SocketLike, Timers } from './fluxer/gateway'
 import type { FetchLike } from './fluxer/instance'
@@ -255,5 +255,196 @@ describe('worker', () => {
     const stored = w.host.data().storage.config as Record<string, unknown>
     assert.equal(stored.webhookUrl, WEBHOOK)
     assert.equal(stored.serverUrl, SERVER)
+  })
+})
+
+// ---- headless setup (a windowless `orca serve`) ----
+
+const FAKE_TOKEN = 'fake-bot-token-0123456789'
+
+async function post(
+  w: TestWorker,
+  path: string,
+  body: unknown,
+  headers: Record<string, string> = {}
+): Promise<{ status: number; text: string; json: Record<string, unknown> }> {
+  const base = new URL((await w.request('state.get')).mcp.url).origin
+  const response = await fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: typeof body === 'string' ? body : JSON.stringify(body)
+  })
+  const text = await response.text()
+  let json: Record<string, unknown> = {}
+  try {
+    json = JSON.parse(text) as Record<string, unknown>
+  } catch {
+    // Not JSON; callers look at the status.
+  }
+  return { status: response.status, text, json }
+}
+
+/** Makes a setup code and reads it back from the plugin log, as `orca plugin logs` would. */
+async function setupCode(w: TestWorker): Promise<string> {
+  const made = await post(w, '/setup/code', {})
+  assert.equal(made.status, 200)
+  const line = [...w.logs].reverse().find((entry) => entry.includes('Setup code:'))
+  const code = /Setup code: ([A-Z0-9]{4}-[A-Z0-9]{4})/.exec(line ?? '')?.[1]
+  assert.ok(code, 'the setup code is in the log')
+  assert.equal(made.text.includes(code), false, 'the code is never in the HTTP answer')
+  return code
+}
+
+describe('headless setup', () => {
+  test('the server listens without a token; /setup refuses without a valid code and voids a code after five misses', async () => {
+    const { worker: w, requests } = await start()
+    const state = await w.request('state.get')
+    assert.equal(state.mcp.listening, true)
+    assert.equal(state.connection.state, 'no-token')
+
+    assert.equal((await post(w, '/setup', { code: 'AAAA-AAAA', action: 'state.get' })).status, 401)
+    const code = await setupCode(w)
+    assert.equal((await post(w, '/setup/code', {})).status, 429, 'a second code right away is refused')
+    for (let miss = 0; miss < 5; miss += 1) {
+      assert.equal((await post(w, '/setup', { code: 'WRNG-CODE', action: 'state.get' })).status, 401)
+    }
+    assert.equal((await post(w, '/setup', { code, action: 'state.get' })).status, 401, 'the right code is void now')
+    assert.equal(requests.length, 0)
+  })
+
+  test('/setup accepts only loopback JSON requests', async () => {
+    const { worker: w } = await start()
+    const code = await setupCode(w)
+    const form = await post(w, '/setup', `code=${code}&action=state.get`, {
+      'content-type': 'application/x-www-form-urlencoded'
+    })
+    assert.equal(form.status, 415)
+    const crossSite = await post(w, '/setup', { code, action: 'state.get' }, { origin: 'https://evil.example.test' })
+    assert.equal(crossSite.status, 403)
+    const ok = await post(w, '/setup', { code, action: 'state.get' })
+    assert.equal(ok.status, 200)
+    assert.equal((ok.json.connection as { state: string }).state, 'no-token')
+  })
+
+  test('a shell sets server, trigger, token and signing secret; secrets reach only plugin secrets, never the log or an answer', async () => {
+    const { worker: w, sockets } = await start({ config: {} })
+    const code = await setupCode(w)
+    const run = (action: string, input?: unknown) => post(w, '/setup', { code, action, input })
+
+    const config = await run('config.save', { serverUrl: SERVER, trigger: 'webhook', webhookUrl: WEBHOOK })
+    assert.equal(config.status, 200)
+    assert.equal((config.json.config as { serverUrl: string }).serverUrl, SERVER)
+
+    const bad = await run('token.set', { token: 'two words' })
+    assert.equal(bad.status, 400)
+    assert.equal(bad.text.includes('two words'), false, 'a refused value is not echoed')
+
+    const token = await run('token.set', { token: FAKE_TOKEN })
+    assert.equal(token.status, 200)
+    assert.equal(token.json.hasToken, true)
+    const secret = await run('webhookSecret.set', { secret: SECRET })
+    assert.equal(secret.status, 200)
+    assert.equal(secret.json.hasWebhookSecret, true)
+    const badSecret = await run('webhookSecret.set', { secret: 'whsec_short' })
+    assert.equal(badSecret.status, 400)
+
+    assert.equal(w.host.data().secrets.botToken, FAKE_TOKEN)
+    assert.equal(w.host.data().secrets.webhookSecret, SECRET)
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    const status = await run('state.get')
+    assert.equal((status.json.connection as { state: string }).state, 'ready')
+
+    const everything = [
+      ...w.logs,
+      JSON.stringify(w.host.data().storage),
+      JSON.stringify(w.posts),
+      config.text,
+      bad.text,
+      token.text,
+      secret.text,
+      badSecret.text,
+      status.text
+    ].join('\n')
+    for (const value of [FAKE_TOKEN, SECRET, SECRET_BYTES.toString('base64'), 'whsec_short']) {
+      assert.equal(everything.includes(value), false, 'a secret leaked into a log, storage or an answer')
+    }
+    assert.ok(w.logs.some((line) => line === 'setup: token.set done'))
+  })
+
+  test('token.clear keeps the setup and MCP server listening', async () => {
+    const { worker: w } = await start({ token: FAKE_TOKEN })
+    const code = await setupCode(w)
+    const cleared = await post(w, '/setup', { code, action: 'token.clear' })
+    assert.equal(cleared.status, 200)
+    assert.equal(cleared.json.hasToken, false)
+    assert.equal((cleared.json.mcp as { listening: boolean }).listening, true)
+    assert.equal((await post(w, '/setup', { code, action: 'state.get' })).status, 200)
+  })
+
+  test('oauth.approve signs Orca in from a shell: the returned address carries a code that buys a working bearer token', async () => {
+    const { worker: w } = await start()
+    const setup = await setupCode(w)
+    const base = new URL((await w.request('state.get')).mcp.url).origin
+    const redirectUri = 'http://127.0.0.1:47123/callback'
+    const registered = await post(w, '/oauth/register', { redirect_uris: [redirectUri], client_name: 'Orca' })
+    assert.equal(registered.status, 201)
+    const clientId = registered.json.client_id as string
+
+    const verifier = 'v'.repeat(64)
+    const challenge = createHash('sha256').update(verifier).digest('base64url')
+    const authorize = new URL(`${base}/oauth/authorize`)
+    for (const [name, value] of Object.entries({
+      response_type: 'code',
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      state: 'state-123',
+      resource: `${base}/mcp`
+    })) {
+      authorize.searchParams.set(name, value)
+    }
+
+    const wrong = await post(w, '/setup', {
+      code: setup,
+      action: 'oauth.approve',
+      input: { authorizationUrl: authorize.toString().replace(clientId, 'fluxer-unknown') }
+    })
+    assert.equal(wrong.status, 400)
+
+    const approved = await post(w, '/setup', {
+      code: setup,
+      action: 'oauth.approve',
+      input: { authorizationUrl: authorize.toString() }
+    })
+    assert.equal(approved.status, 200)
+    const landed = new URL(approved.json.redirect as string)
+    assert.equal(`${landed.origin}${landed.pathname}`, redirectUri)
+    assert.equal(landed.searchParams.get('state'), 'state-123')
+    assert.equal(landed.searchParams.get('iss'), base)
+    assert.equal(w.logs.some((line) => line.includes(landed.searchParams.get('code')!)), false)
+
+    const tokenResponse = await fetch(`${base}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code: landed.searchParams.get('code')!,
+        code_verifier: verifier,
+        client_id: clientId,
+        redirect_uri: redirectUri
+      })
+    })
+    assert.equal(tokenResponse.status, 200)
+    const { access_token: access } = (await tokenResponse.json()) as { access_token: string }
+    const tools = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${access}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
+    })
+    assert.equal(tools.status, 200)
+    const listed = (await tools.json()) as { result: { tools: { name: string }[] } }
+    assert.ok(listed.result.tools.some((tool) => tool.name === 'fluxer_post'))
   })
 })

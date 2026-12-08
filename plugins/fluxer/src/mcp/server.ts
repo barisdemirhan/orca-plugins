@@ -1,6 +1,7 @@
 // The loopback MCP endpoint (Streamable HTTP, JSON answers only) with its OAuth server. It
 // listens on 127.0.0.1, accepts only loopback Host and Origin headers (DNS rebinding), and wants
-// a bearer token from the OAuth flow on every /mcp call.
+// a bearer token from the OAuth flow on every /mcp call. /setup lets a shell on the same host
+// configure the plugin where no panel can be shown (a windowless `orca serve`).
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { HttpAnswer, OAuthServer } from './oauth'
 
@@ -27,6 +28,11 @@ export type McpServerOptions = {
   createOAuth: (issuer: string, resource: string) => OAuthServer
   serverInfo: { name: string; version: string }
   log: (message: string) => void
+  /** Headless setup: `POST /setup/code` makes a code, `POST /setup` runs an action with it. */
+  setup?: {
+    newCode(): HttpAnswer
+    run(body: unknown): Promise<HttpAnswer>
+  }
 }
 
 class HttpError extends Error {
@@ -139,6 +145,10 @@ export class McpHttpServer {
       send(response, await oauth.token(form))
       return
     }
+    if (path === '/setup' || path === '/setup/code') {
+      await this.handleSetup(request, response, path, method)
+      return
+    }
     if (path === '/mcp') {
       if (!(await oauth.verifyBearer(request.headers.authorization))) {
         send(response, {
@@ -158,6 +168,30 @@ export class McpHttpServer {
       return
     }
     send(response, { status: 404, json: { error: 'not_found' } })
+  }
+
+  private async handleSetup(
+    request: IncomingMessage,
+    response: ServerResponse,
+    path: string,
+    method: string
+  ): Promise<void> {
+    const setup = this.options.setup
+    if (!setup) {
+      send(response, { status: 404, json: { error: 'not_found' } })
+      return
+    }
+    if (method !== 'POST') {
+      send(response, { status: 405, json: { error: 'method_not_allowed' }, headers: { allow: 'POST' } })
+      return
+    }
+    // JSON only: a page cannot send it cross-site without a preflight this server never answers.
+    if (!(request.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')) {
+      send(response, { status: 415, json: { error: 'Send Content-Type: application/json' } })
+      return
+    }
+    const body = parseJson(await readBody(request, MAX_OAUTH_BODY))
+    send(response, path === '/setup/code' ? setup.newCode() : await setup.run(body))
   }
 
   private async handleRpc(request: IncomingMessage, response: ServerResponse): Promise<void> {

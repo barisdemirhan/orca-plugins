@@ -333,11 +333,11 @@ function McpCard({ current }: { current: FluxerState }) {
           </Callout>
         ) : !mcp.listening ? (
           <Text size="xs" muted>
-            Starts once a bot token is saved.
+            Starting…
           </Text>
         ) : null}
         <Text size="xs" muted>
-          Orca adds this server to its MCP list as “fluxer”. When an agent signs in, a browser page asks for a pairing code: create one here.
+          Orca adds this server to its MCP list as “fluxer”. When you sign it in under Settings → MCP servers, a browser page asks for a pairing code: create one here.
         </Text>
         {mcp.pairingCode ? (
           <Row justify="between">

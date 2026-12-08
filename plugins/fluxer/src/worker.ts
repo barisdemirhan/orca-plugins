@@ -15,7 +15,7 @@ import {
 import { realClock, SlidingWindow, type Clock } from './fluxer/rate-limit'
 import { FluxerHttpError, FluxerRest } from './fluxer/rest'
 import { isThreadChannel, type FluxerChannel, type FluxerUser, type MessageCreateEvent } from './fluxer/types'
-import { emptyOAuthState, OAuthServer, safeEqual, type OAuthState } from './mcp/oauth'
+import { emptyOAuthState, OAuthServer, safeEqual, type HttpAnswer, type OAuthState } from './mcp/oauth'
 import { McpHttpServer } from './mcp/server'
 import { createTools, isAllowedUploadPath, MAX_FILE_BYTES } from './mcp/tools'
 import type {
@@ -23,6 +23,7 @@ import type {
   FluxerConfig,
   FluxerState,
   LastWake,
+  SetupAction,
   WorkspaceChoice
 } from './protocol'
 import {
@@ -36,7 +37,7 @@ import {
 
 /** The manifest's `contributes.mcpServers` URL names this port; change both together. */
 export const MCP_PORT = 39271
-const VERSION = '0.1.0'
+const VERSION = '0.2.0'
 const OFFICIAL_ENDPOINTS: InstanceEndpoints = {
   api: 'https://fluxer.com/api',
   gateway: 'wss://gateway.fluxer.com'
@@ -49,6 +50,9 @@ const MAX_FOLLOWED = 200
 const MAX_CHANNEL_TYPES = 5000
 const PAIRING_TTL_MS = 10 * 60 * 1000
 const PAIRING_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+const SETUP_TTL_MS = 10 * 60 * 1000
+const SETUP_CODE_COOLDOWN_MS = 5_000
+const MAX_SETUP_FAILURES = 5
 const RETRY_MS = 30_000
 const EYES = '👀'
 const DONE = '✅'
@@ -183,6 +187,7 @@ class FluxerPlugin {
   private mcpError: string | null = null
   private oauthState: OAuthState | null = null
   private pairing: { code: string; expiresAt: number } | null = null
+  private setup: { code: string; createdAt: number; expiresAt: number; failures: number } | null = null
   private readonly recent = new RecentIds()
   private readonly wakeWindow = new SlidingWindow(WAKES_PER_MINUTE, 60_000)
   private inbox: WakeEvent[] = []
@@ -198,7 +203,7 @@ class FluxerPlugin {
     this.tools = createTools({
       rest: () => {
         if (!this.rest || !this.botUser) {
-          throw new Error('The Fluxer plugin is not connected. Set the bot token in the Fluxer panel.')
+          throw new Error('The Fluxer plugin is not connected. Set the bot token in the Fluxer panel, or through /setup on a server without one.')
         }
         return this.rest
       },
@@ -221,6 +226,9 @@ class FluxerPlugin {
     this.protection = await this.readProtection()
     this.token = await this.safeSecret(KEY.token)
     this.webhookSecret = await this.safeSecret(KEY.webhookSecret)
+    // Always listening: /setup must work before there is a token, and Orca checks the MCP
+    // server's sign-in as soon as the plugin is on. Tools answer "not connected" until then.
+    await this.ensureMcp()
     if (this.token) {
       void this.connect()
     } else {
@@ -600,6 +608,10 @@ class FluxerPlugin {
       tools: () => this.tools,
       serverInfo: { name: 'fluxer', version: VERSION },
       log: (message) => this.orca.log(message),
+      setup: {
+        newCode: () => this.newSetupCode(),
+        run: (body) => this.runSetup(body)
+      },
       createOAuth: (issuer, resource) =>
         new OAuthServer({
           issuer,
@@ -645,99 +657,194 @@ class FluxerPlugin {
   }
 
   private newPairing(): void {
-    let code = ''
-    for (let index = 0; index < 8; index += 1) {
-      code += PAIRING_ALPHABET[randomInt(PAIRING_ALPHABET.length)]
-    }
+    const code = randomCode()
     this.pairing = { code, expiresAt: runtime.clock.now() + PAIRING_TTL_MS }
     this.mcp?.oauth?.resetPairingAttempts()
   }
 
-  // ---- panel ----
+  // ---- panel and headless setup ----
+
+  /**
+   * What the panel can do, by request name. `/setup` runs the same actions for a shell on this
+   * host, where no panel can be shown (a windowless `orca serve`).
+   */
+  private actions(): { [Name in SetupAction]: (input: Record<string, unknown>) => Promise<unknown> } {
+    return {
+      'state.get': async () => this.snapshot(),
+      'config.save': (input) => this.saveConfig(input as Partial<FluxerConfig>),
+      'token.set': (input) => this.setToken(input.token),
+      'token.clear': () => this.clearToken(),
+      'webhookSecret.set': (input) => this.setWebhookSecret(input.secret),
+      'pairing.new': async () => this.pairingNew(),
+      'mcp.revokeAll': () => this.revokeAll(),
+      'connection.restart': () => this.restartConnection(),
+      'workspaces.list': () => this.listWorkspaces(),
+      'oauth.approve': (input) => this.approveSignIn(input.authorizationUrl)
+    }
+  }
 
   private registerHandlers(): void {
     const panels = this.orca.panels
     panels.handle('state.get', () => this.snapshot())
-    panels.handle('config.save', async (input) => {
-      const previous = this.config
-      const next = this.validateConfig({ ...previous, ...input })
-      this.config = next
-      await this.orca.storage.set(KEY.config, next)
-      if (next.serverUrl !== previous.serverUrl && this.token) {
-        void this.connect()
-      }
-      this.publish()
-      return this.snapshot()
-    })
-    panels.handle('token.set', async (input) => {
-      const token = String(input?.token ?? '').trim().replace(/^Bot\s+/i, '')
-      if (token === '' || token.length > 512 || /\s/.test(token)) {
-        throw hostCode('invalid_params', 'Paste the bot token exactly as Fluxer shows it')
+    panels.handle('config.save', (input) => this.saveConfig(input))
+    panels.handle('token.set', (input) => this.setToken(input?.token))
+    panels.handle('token.clear', () => this.clearToken())
+    panels.handle('webhookSecret.set', (input) => this.setWebhookSecret(input?.secret))
+    panels.handle('pairing.new', () => this.pairingNew())
+    panels.handle('mcp.revokeAll', () => this.revokeAll())
+    panels.handle('connection.restart', () => this.restartConnection())
+    panels.handle('workspaces.list', () => this.listWorkspaces())
+  }
+
+  private async saveConfig(input: Partial<FluxerConfig>): Promise<FluxerState> {
+    const previous = this.config
+    const next = this.validateConfig({ ...previous, ...input })
+    this.config = next
+    await this.orca.storage.set(KEY.config, next)
+    if (next.serverUrl !== previous.serverUrl && this.token) {
+      void this.connect()
+    }
+    this.publish()
+    return this.snapshot()
+  }
+
+  private async setToken(raw: unknown): Promise<FluxerState> {
+    const token = String(raw ?? '').trim().replace(/^Bot\s+/i, '')
+    if (token === '' || token.length > 512 || /\s/.test(token)) {
+      throw hostCode('invalid_params', 'Paste the bot token exactly as Fluxer shows it')
+    }
+    if (this.protection === 'unavailable') {
+      throw hostCode(
+        'unavailable',
+        'This computer has no OS key store for plugin secrets, so the token cannot be kept safely'
+      )
+    }
+    await this.orca.secrets.set(KEY.token, token)
+    this.token = token
+    void this.connect()
+    return this.snapshot()
+  }
+
+  private async clearToken(): Promise<FluxerState> {
+    await this.orca.secrets.delete(KEY.token)
+    this.token = null
+    this.disconnect()
+    this.setConnection('no-token', null)
+    return this.snapshot()
+  }
+
+  private async setWebhookSecret(raw: unknown): Promise<FluxerState> {
+    const secret = String(raw ?? '').trim()
+    if (secret === '') {
+      await this.orca.secrets.delete(KEY.webhookSecret)
+      this.webhookSecret = null
+    } else {
+      if (!/^whsec_[A-Za-z0-9+/=]{16,}$/.test(secret)) {
+        throw hostCode('invalid_params', 'A signing secret starts with whsec_')
       }
       if (this.protection === 'unavailable') {
         throw hostCode(
           'unavailable',
-          'This computer has no OS key store for plugin secrets, so the token cannot be kept safely'
+          'This computer has no OS key store for plugin secrets, so the signing secret cannot be kept safely'
         )
       }
-      await this.orca.secrets.set(KEY.token, token)
-      this.token = token
-      void this.connect()
-      return this.snapshot()
-    })
-    panels.handle('token.clear', async () => {
-      await this.orca.secrets.delete(KEY.token)
-      this.token = null
-      this.disconnect()
-      await this.mcp?.stop()
-      this.mcp = null
-      this.setConnection('no-token', null)
-      return this.snapshot()
-    })
-    panels.handle('webhookSecret.set', async (input) => {
-      const secret = String(input?.secret ?? '').trim()
-      if (secret === '') {
-        await this.orca.secrets.delete(KEY.webhookSecret)
-        this.webhookSecret = null
-      } else {
-        if (!/^whsec_[A-Za-z0-9+/=]{16,}$/.test(secret)) {
-          throw hostCode('invalid_params', 'A signing secret starts with whsec_')
-        }
-        await this.orca.secrets.set(KEY.webhookSecret, secret)
-        this.webhookSecret = secret
+      await this.orca.secrets.set(KEY.webhookSecret, secret)
+      this.webhookSecret = secret
+    }
+    this.publish()
+    return this.snapshot()
+  }
+
+  private pairingNew(): FluxerState {
+    this.newPairing()
+    this.publish()
+    return this.snapshot()
+  }
+
+  private async restartConnection(): Promise<FluxerState> {
+    await this.ensureMcp()
+    void this.connect()
+    return this.snapshot()
+  }
+
+  private async revokeAll(): Promise<FluxerState> {
+    if (this.mcp?.oauth) {
+      await this.mcp.oauth.revokeAll()
+    } else {
+      this.oauthState = emptyOAuthState()
+      await this.orca.storage.set(KEY.oauth, this.oauthState as unknown as Parameters<OrcaWorkerApi['storage']['set']>[1])
+    }
+    this.publish()
+    return this.snapshot()
+  }
+
+  private async listWorkspaces(): Promise<{ workspaces: WorkspaceChoice[] }> {
+    const result = await this.orca.host.call('workspace.list', {})
+    const workspaces: WorkspaceChoice[] = result.workspaces
+      .filter((workspace) => workspace.hostId === 'local' || workspace.hostId === null)
+      .map((workspace) => ({ id: workspace.id, name: workspace.name, project: workspace.project ?? null }))
+    return { workspaces }
+  }
+
+  private async approveSignIn(raw: unknown): Promise<{ redirect: string }> {
+    const oauth = this.mcp?.oauth
+    if (!oauth) {
+      throw hostCode('unavailable', this.mcpError ?? 'The MCP server is not running')
+    }
+    const outcome = await oauth.approve(String(raw ?? ''))
+    if ('error' in outcome) {
+      throw hostCode('invalid_params', outcome.error)
+    }
+    return outcome
+  }
+
+  /** Makes a setup code and prints it to the plugin log, which only the Orca host's admin reads. */
+  private newSetupCode(): HttpAnswer {
+    const now = runtime.clock.now()
+    if (this.setup && now - this.setup.createdAt < SETUP_CODE_COOLDOWN_MS) {
+      return { status: 429, json: { error: 'A setup code was just made; read it with orca plugin logs' } }
+    }
+    const code = randomCode()
+    this.setup = { code, createdAt: now, expiresAt: now + SETUP_TTL_MS, failures: 0 }
+    this.orca.log(`Setup code: ${code.slice(0, 4)}-${code.slice(4)} (valid 10 minutes, for POST /setup)`)
+    return { status: 200, json: { ok: true, hint: 'Read the code with: orca plugin logs <plugin key>' } }
+  }
+
+  private async runSetup(body: unknown): Promise<HttpAnswer> {
+    const request = (typeof body === 'object' && body !== null ? body : {}) as Record<string, unknown>
+    const setup = this.setup
+    const typed = String(request.code ?? '').replace(/[\s-]/g, '').toUpperCase()
+    if (!setup || setup.expiresAt < runtime.clock.now()) {
+      return { status: 401, json: { error: 'No valid setup code. Make one with POST /setup/code.' } }
+    }
+    if (!safeEqual(typed, setup.code)) {
+      setup.failures += 1
+      if (setup.failures >= MAX_SETUP_FAILURES) {
+        this.setup = null
+        this.orca.log('setup: too many wrong codes; the setup code is void')
       }
-      this.publish()
-      return this.snapshot()
-    })
-    panels.handle('pairing.new', () => {
-      this.newPairing()
-      this.publish()
-      return this.snapshot()
-    })
-    panels.handle('mcp.revokeAll', async () => {
-      if (this.mcp?.oauth) {
-        await this.mcp.oauth.revokeAll()
-      } else {
-        this.oauthState = emptyOAuthState()
-        await this.orca.storage.set(KEY.oauth, this.oauthState as unknown as Parameters<OrcaWorkerApi['storage']['set']>[1])
-      }
-      this.publish()
-      return this.snapshot()
-    })
-    panels.handle('connection.restart', async () => {
-      if (!this.mcp) {
-        await this.ensureMcp()
-      }
-      void this.connect()
-      return this.snapshot()
-    })
-    panels.handle('workspaces.list', async () => {
-      const result = await this.orca.host.call('workspace.list', {})
-      const workspaces: WorkspaceChoice[] = result.workspaces
-        .filter((workspace) => workspace.hostId === 'local' || workspace.hostId === null)
-        .map((workspace) => ({ id: workspace.id, name: workspace.name, project: workspace.project ?? null }))
-      return { workspaces }
-    })
+      return { status: 401, json: { error: 'Wrong setup code' } }
+    }
+    setup.failures = 0
+    const action = String(request.action ?? '')
+    const actions = this.actions()
+    if (!(action in actions)) {
+      return { status: 400, json: { error: `Unknown action. One of: ${Object.keys(actions).join(', ')}` } }
+    }
+    const input = (typeof request.input === 'object' && request.input !== null ? request.input : {}) as Record<
+      string,
+      unknown
+    >
+    try {
+      const result = await actions[action as SetupAction](input)
+      this.orca.log(`setup: ${action} done`)
+      return { status: 200, json: result }
+    } catch (error) {
+      // Messages are written here and never quote the input, so no secret reaches the log.
+      const message = describe(error)
+      this.orca.log(`setup: ${action} failed: ${message}`)
+      return { status: 400, json: { error: message } }
+    }
   }
 
   private validateConfig(raw: FluxerConfig): FluxerConfig {
@@ -854,6 +961,14 @@ class FluxerPlugin {
       // Notifications are a courtesy.
     }
   }
+}
+
+function randomCode(): string {
+  let code = ''
+  for (let index = 0; index < 8; index += 1) {
+    code += PAIRING_ALPHABET[randomInt(PAIRING_ALPHABET.length)]
+  }
+  return code
 }
 
 function describe(error: unknown): string {
