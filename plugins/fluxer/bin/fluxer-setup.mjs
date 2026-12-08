@@ -1,0 +1,601 @@
+#!/usr/bin/env node
+// fluxer-setup: connects a Fluxer bot to an Orca bot through the Fluxer plugin in one command.
+// It talks to the plugin's loopback setup endpoint (POST /setup) and to the `orca` CLI. It never
+// prints, logs or passes on the command line the bot token, the webhook address, the signing
+// secret or the setup code. No dependencies: Node 18 or newer.
+import { spawn } from 'node:child_process'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { createServer, connect as tcpConnect } from 'node:net'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import readline from 'node:readline'
+
+const PLUGIN_PORT = 39271
+const MCP_URL = `http://127.0.0.1:${PLUGIN_PORT}/mcp`
+const TOOL_NAME = 'fluxer'
+const POLL_MS = Number(process.env.FLUXER_SETUP_POLL_MS) || 2000
+const MANUAL_PROFILE = "Fluxer → User Settings → Developer → Applications → your bot's application → Bot profile"
+
+const HELP = `fluxer-setup: connect a Fluxer bot to an Orca bot
+
+Usage:
+  fluxer-setup [install] --bot <Orca bot> [options]   set up, or finish a half-done setup
+  fluxer-setup status    --bot <Orca bot> [options]   what is set up and what is missing
+  fluxer-setup owner     --bot <Orca bot> [options]   a new owner pairing code (owner status: show owners)
+  fluxer-setup identity  --bot <Orca bot> [options]   apply the Orca bot's name and avatar again
+  fluxer-setup reset     --bot <Orca bot> [options]   remove everything this setup added
+
+Options:
+  --environment <name>  the paired Orca server the plugin runs on (as for orca --environment)
+  --ssh <host>          reach that server's plugin through an SSH tunnel (needed with --environment)
+  --setup-url <url>     the plugin's setup address when it is not on 127.0.0.1:${PLUGIN_PORT}
+  --server <url>        the Fluxer instance (default: keep the current one, first time https://fluxer.com)
+  --plugin <key>        the plugin key, when more than one Fluxer plugin is installed
+  --no-wait             print the owner code and exit instead of waiting for the DM
+
+Secrets are typed hidden, or read from FLUXER_BOT_TOKEN, FLUXER_WEBHOOK_URL and
+FLUXER_WEBHOOK_SECRET. They go only to the plugin, which keeps them in the OS keyring.`
+
+class SetupError extends Error {}
+
+// ---- arguments ----
+
+function parseArgs(argv) {
+  const options = { words: [], wait: true }
+  const takes = { '--bot': 'bot', '--environment': 'environment', '--ssh': 'ssh', '--setup-url': 'setupUrl', '--server': 'server', '--plugin': 'plugin' }
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index]
+    const [flag, inline] = arg.startsWith('--') && arg.includes('=') ? [arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)] : [arg, undefined]
+    if (flag in takes) {
+      const value = inline ?? argv[(index += 1)]
+      if (value === undefined || value === '') throw new SetupError(`${flag} needs a value`)
+      options[takes[flag]] = value
+    } else if (flag === '--no-wait') {
+      options.wait = false
+    } else if (flag === '--help' || flag === '-h') {
+      options.help = true
+    } else if (flag.startsWith('-')) {
+      throw new SetupError(`Unknown option ${flag}. See fluxer-setup --help`)
+    } else {
+      options.words.push(arg)
+    }
+  }
+  return options
+}
+
+// ---- output ----
+
+const out = (line = '') => process.stdout.write(`${line}\n`)
+const step = (line) => out(`• ${line}`)
+const done = (line) => out(`  ✓ ${line}`)
+const warn = (line) => out(`  ! ${line}`)
+
+// ---- processes ----
+
+function run(command, args, { input } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', (chunk) => (stdout += chunk))
+    child.stderr.on('data', (chunk) => (stderr += chunk))
+    child.on('error', (error) =>
+      reject(new SetupError(error.code === 'ENOENT' ? `${command} is not on PATH` : `${command} failed to start: ${error.message}`))
+    )
+    child.on('close', (code) => resolve({ code, stdout, stderr }))
+    child.stdin.end(input ?? '')
+  })
+}
+
+function makeOrca(environment) {
+  const scope = environment ? ['--environment', environment] : []
+  return async function orca(args, { quiet = false } = {}) {
+    const result = await run('orca', [...args, ...scope, '--json'])
+    let parsed = null
+    try {
+      parsed = JSON.parse(result.stdout)
+    } catch {
+      // Not JSON; reported below.
+    }
+    if (parsed?.ok === true) {
+      return parsed.result
+    }
+    if (quiet) {
+      return null
+    }
+    const reason = parsed?.error?.message ?? (result.stderr.trim().split('\n').pop() || `exit ${result.code}`)
+    throw new SetupError(`orca ${args.slice(0, 3).join(' ')}: ${reason}`)
+  }
+}
+
+// ---- hidden and plain prompts ----
+
+async function ask(label, { hidden = false, env } = {}) {
+  if (env && process.env[env]) {
+    return process.env[env].trim()
+  }
+  if (!process.stdin.isTTY) {
+    throw new SetupError(`${label} is needed${env ? `: set ${env} or run this in a terminal` : '; run this in a terminal'}`)
+  }
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true })
+    if (hidden) {
+      // Echo only the question, never what is typed.
+      rl._writeToOutput = (text) => {
+        if (text.startsWith(label)) process.stdout.write(text)
+      }
+    }
+    rl.question(`${label}: `, (answer) => {
+      rl.close()
+      if (hidden) process.stdout.write('\n')
+      resolve(answer.trim())
+    })
+  })
+}
+
+// ---- the plugin's setup endpoint ----
+
+async function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = createServer()
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address()
+      server.close(() => resolve(port))
+    })
+  })
+}
+
+async function openTunnel(host) {
+  const port = await freePort()
+  const child = spawn('ssh', ['-N', '-o', 'ExitOnForwardFailure=yes', '-L', `${port}:127.0.0.1:${PLUGIN_PORT}`, host], {
+    stdio: ['ignore', 'ignore', 'pipe']
+  })
+  let failure = ''
+  child.stderr.on('data', (chunk) => (failure += chunk))
+  const exited = new Promise((resolve) => child.once('exit', resolve))
+  for (let tries = 0; tries < 60; tries += 1) {
+    const open = await new Promise((resolve) => {
+      const socket = tcpConnect(port, '127.0.0.1')
+      socket.once('connect', () => (socket.destroy(), resolve(true)))
+      socket.once('error', () => resolve(false))
+    })
+    if (open) {
+      return { url: `http://127.0.0.1:${port}`, close: () => child.kill() }
+    }
+    const ended = await Promise.race([exited.then(() => true), new Promise((resolve) => setTimeout(() => resolve(false), 250))])
+    if (ended) break
+  }
+  child.kill()
+  throw new SetupError(`The SSH tunnel to ${host} did not open: ${failure.trim().split('\n').pop() || 'no answer'}`)
+}
+
+class Plugin {
+  constructor(base, key, orca) {
+    this.base = base.replace(/\/+$/, '')
+    this.key = key
+    this.orca = orca
+    this.code = null
+  }
+
+  async post(path, body) {
+    let response
+    try {
+      response = await fetch(`${this.base}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body)
+      })
+    } catch {
+      throw new SetupError(
+        `The Fluxer plugin does not answer at ${this.base}. Is it installed and enabled? For a plugin on another server pass --environment and --ssh.`
+      )
+    }
+    const text = await response.text()
+    let json = {}
+    try {
+      json = JSON.parse(text)
+    } catch {
+      // Not JSON; the status says enough.
+    }
+    return { status: response.status, json }
+  }
+
+  /** A setup code from the plugin log, as only the Orca host's admin can read it. */
+  async newCode() {
+    const made = await this.post('/setup/code', {})
+    if (made.status !== 200 && made.status !== 429) {
+      throw new SetupError(`The plugin refused a setup code: ${made.json.error ?? `HTTP ${made.status}`}`)
+    }
+    for (let tries = 0; tries < 20; tries += 1) {
+      const logs = await this.orca(['plugin', 'logs', this.key])
+      const lines = (logs?.lines ?? []).map((line) =>
+        typeof line === 'string' ? line : String(line?.message ?? line?.text ?? line?.line ?? '')
+      )
+      const found = lines
+        .map((line) => /Setup code: ([A-Z0-9]{4}-[A-Z0-9]{4})/.exec(line)?.[1])
+        .filter(Boolean)
+        .pop()
+      if (found) {
+        this.code = found
+        return
+      }
+      await sleep(250)
+    }
+    throw new SetupError('The setup code did not show up in the plugin log (orca plugin logs)')
+  }
+
+  async call(action, input) {
+    if (!this.code) await this.newCode()
+    let answer = await this.post('/setup', { code: this.code, action, input })
+    if (answer.status === 401) {
+      await sleep(1100)
+      await this.newCode()
+      answer = await this.post('/setup', { code: this.code, action, input })
+    }
+    if (answer.status !== 200) {
+      throw new SetupError(`${action}: ${answer.json.error ?? `HTTP ${answer.status}`}`)
+    }
+    return answer.json
+  }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function waitFor(read, ready, { tries = 30, ms = 500 } = {}) {
+  let value = await read()
+  for (let attempt = 0; attempt < tries && !ready(value); attempt += 1) {
+    await sleep(ms)
+    value = await read()
+  }
+  return value
+}
+
+// ---- context ----
+
+async function context(options) {
+  if (!options.bot) {
+    throw new SetupError('Name the Orca bot: --bot <name>. See fluxer-setup --help')
+  }
+  if (options.environment && !options.ssh && !options.setupUrl) {
+    throw new SetupError(
+      `The plugin runs on ${options.environment}; its setup address is that server's loopback. Pass --ssh <host> to tunnel to it, or run this command on that server.`
+    )
+  }
+  const orca = makeOrca(options.environment)
+  const listed = await orca(['plugin', 'list'])
+  const fluxers = (listed?.plugins ?? []).filter((plugin) =>
+    options.plugin ? plugin.pluginKey === options.plugin : /(^|\.)fluxer$/.test(plugin.pluginKey)
+  )
+  if (fluxers.length === 0) {
+    throw new SetupError(
+      'The Fluxer plugin is not installed on this Orca. Install it first: orca plugin catalog add barisdemirhan/orca-plugins, then orca plugin install barisdemirhan.fluxer'
+    )
+  }
+  if (fluxers.length > 1) {
+    throw new SetupError(`More than one Fluxer plugin: ${fluxers.map((plugin) => plugin.pluginKey).join(', ')}. Pick one with --plugin.`)
+  }
+  const plugin = fluxers[0]
+  if (plugin.status === 'disabled') {
+    throw new SetupError(`The Fluxer plugin is disabled. Enable it: orca plugin enable ${plugin.pluginKey}`)
+  }
+  const bots = (await orca(['bot', 'list']))?.bots ?? []
+  const bot = bots.find((entry) => entry.name?.toLowerCase() === options.bot.toLowerCase())
+  if (!bot) {
+    throw new SetupError(`No Orca bot named ${options.bot}. Bots here: ${bots.map((entry) => entry.name).join(', ') || 'none'}`)
+  }
+  const tunnel = options.ssh && !options.setupUrl ? await openTunnel(options.ssh) : null
+  const setup = new Plugin(options.setupUrl ?? tunnel?.url ?? `http://127.0.0.1:${PLUGIN_PORT}`, plugin.pluginKey, orca)
+  return { orca, plugin, bot, setup, close: () => tunnel?.close() }
+}
+
+const automationName = (bot) => `Fluxer · ${bot.name}`
+
+async function findAutomations(orca, bot) {
+  const listed = await orca(['automations', 'list'])
+  return (listed?.automations ?? []).filter((automation) => automation.name === automationName(bot) && automation.bot?.botId === bot.id)
+}
+
+async function ownTool(orca, bot) {
+  const tools = await orca(['bot', 'tools', '--bot', bot.name])
+  const entry = (tools?.own ?? []).find((tool) => tool.name === TOOL_NAME) ?? null
+  const problem = tools?.problems?.[TOOL_NAME] ?? null
+  return { entry, problem: problem ? String(typeof problem === 'string' ? problem : problem.message ?? 'needs a sign-in') : null }
+}
+
+// ---- install steps ----
+
+async function stepConnection(ctx, options) {
+  step('Fluxer connection')
+  let state = await ctx.setup.call('state.get')
+  if (state.secretsProtection === 'unavailable') {
+    throw new SetupError('This Orca host has no OS keyring, so the plugin will not store a token. Set up a keyring (Secret Service on Linux) first.')
+  }
+  if (options.server && options.server.replace(/\/+$/, '') !== state.config.serverUrl) {
+    state = await ctx.setup.call('config.save', { serverUrl: options.server })
+    done(`server ${state.config.serverUrl}`)
+  }
+  const healthy = () => state.hasToken && state.connection.state !== 'failed'
+  if (healthy()) {
+    state = await waitFor(() => ctx.setup.call('state.get'), (s) => s.connection.state === 'ready' || s.connection.state === 'failed')
+  }
+  if (!healthy()) {
+    if (state.hasToken) warn(state.connection.detail ?? 'the saved token does not work')
+    out(`  The bot token is in Fluxer: User Settings → Applications → your application → Bot → token.`)
+    const token = await ask('  Bot token (hidden)', { hidden: true, env: 'FLUXER_BOT_TOKEN' })
+    if (!token) throw new SetupError('No token typed')
+    await ctx.setup.call('token.set', { token })
+    state = await waitFor(() => ctx.setup.call('state.get'), (s) => s.connection.state === 'ready' || s.connection.state === 'failed', { tries: 60 })
+  }
+  if (state.connection.state !== 'ready') {
+    throw new SetupError(`Fluxer did not connect: ${state.connection.detail ?? state.connection.state}. Rerun to type another token.`)
+  }
+  done(`connected as ${state.connection.bot} on ${state.config.serverUrl}`)
+  return state
+}
+
+async function stepWebhook(ctx, state) {
+  step('Orca automation (webhook.call)')
+  let automations = await findAutomations(ctx.orca, ctx.bot)
+  if (automations.length === 0) {
+    await ctx.orca(['automations', 'create', '--name', automationName(ctx.bot), '--bot', ctx.bot.name, '--on', 'webhook.call', '--prompt', state.automationPrompt])
+    automations = await findAutomations(ctx.orca, ctx.bot)
+    done(`created "${automationName(ctx.bot)}"`)
+  } else {
+    done(`"${automationName(ctx.bot)}" is there`)
+  }
+  const wired = state.config.trigger === 'webhook' && state.config.webhookUrl !== '' && state.hasWebhookSecret
+  if (wired) {
+    done('the plugin already has its address and signing secret')
+    return state
+  }
+  out(`  In Orca open Automations → "${automationName(ctx.bot)}" and copy its webhook address and signing secret.`)
+  const webhookUrl = await ask('  Webhook address (hidden)', { hidden: true, env: 'FLUXER_WEBHOOK_URL' })
+  const secret = await ask('  Signing secret whsec_… (hidden)', { hidden: true, env: 'FLUXER_WEBHOOK_SECRET' })
+  await ctx.setup.call('config.save', { trigger: 'webhook', webhookUrl })
+  state = await ctx.setup.call('webhookSecret.set', { secret })
+  done('address and signing secret saved in the plugin')
+  return state
+}
+
+/** Signs the bot's fluxer tool in: the plugin approves the page `orca bot tools connect` prints. */
+async function signIn(ctx, options) {
+  const scope = options.environment ? ['--environment', options.environment] : []
+  const child = spawn('orca', ['bot', 'tools', 'connect', TOOL_NAME, '--bot', ctx.bot.name, ...scope], { stdio: ['pipe', 'pipe', 'pipe'] })
+  let seen = ''
+  const exited = new Promise((resolve) => child.once('close', resolve))
+  const page = await new Promise((resolve) => {
+    const look = (chunk) => {
+      seen += chunk
+      const match = /https?:\/\/[^\s"'<>]+\/oauth\/authorize\?[^\s"'<>]+/.exec(seen)
+      if (match) resolve(match[0])
+    }
+    child.stdout.on('data', look)
+    child.stderr.on('data', look)
+    exited.then(() => resolve(null))
+    setTimeout(() => resolve(null), 30_000).unref()
+  })
+  if (!page) {
+    child.kill()
+    throw new SetupError('orca bot tools connect printed no sign-in page')
+  }
+  const { redirect } = await ctx.setup.call('oauth.approve', { authorizationUrl: page })
+  // A local Orca waits for the browser to land on its callback; a paired server waits for the pasted address.
+  if (!options.environment) {
+    await fetch(redirect).catch(() => {})
+  }
+  child.stdin.end(`${redirect}\n`)
+  let timer
+  const code = await Promise.race([exited, new Promise((resolve) => (timer = setTimeout(() => resolve('timeout'), 60_000)))])
+  clearTimeout(timer)
+  if (code === 'timeout') {
+    child.kill()
+    throw new SetupError('orca bot tools connect did not finish the sign-in')
+  }
+  if (code !== 0) {
+    throw new SetupError(`orca bot tools connect failed (exit ${code})`)
+  }
+}
+
+async function stepTool(ctx, options) {
+  step(`MCP tool "${TOOL_NAME}" for ${ctx.bot.name}`)
+  let tool = await ownTool(ctx.orca, ctx.bot)
+  if (!tool.entry) {
+    await ctx.orca(['bot', 'tools', 'add', MCP_URL, '--name', TOOL_NAME, '--bot', ctx.bot.name])
+    tool = await ownTool(ctx.orca, ctx.bot)
+    done('added')
+  }
+  let state = await ctx.setup.call('state.get')
+  if (state.mcp.clients > 0 && !tool.problem) {
+    done('signed in')
+    return state
+  }
+  await signIn(ctx, options)
+  state = await ctx.setup.call('state.get')
+  tool = await ownTool(ctx.orca, ctx.bot)
+  if (state.mcp.clients === 0 || tool.problem) {
+    throw new SetupError(`The sign-in did not stick: ${tool.problem ?? 'the plugin has no MCP sign-in'}`)
+  }
+  done('signed in, no paste needed')
+  return state
+}
+
+async function stepIdentity(ctx) {
+  step(`Name and avatar of ${ctx.bot.name}`)
+  let state = await ctx.setup.call('state.get')
+  if (state.config.orcaBot.toLowerCase() !== ctx.bot.name.toLowerCase()) {
+    state = await ctx.setup.call('config.save', { orcaBot: ctx.bot.name })
+  }
+  await ctx.setup.call('identity.sync')
+  state = await waitFor(() => ctx.setup.call('state.get'), (s) => s.identity.status !== 'syncing', { tries: 60 })
+  reportIdentity(state.identity)
+  return state
+}
+
+function reportIdentity(identity) {
+  if (identity.status === 'off') {
+    warn('identity sync is off (no Orca bot chosen)')
+    return
+  }
+  if (identity.error) warn(identity.error)
+  if (identity.guilds.length === 0) {
+    warn('the bot is on no Fluxer server yet; it takes the name and avatar when it joins')
+  }
+  for (const guild of identity.guilds) {
+    const line = `${guild.guildName}: name ${guild.nick}, avatar ${guild.avatar}`
+    if (guild.nick === 'no-permission') warn(`${line} (give the bot's role CHANGE_NICKNAME)`)
+    else if (guild.avatar === 'feature-off') warn(`${line} (per-server profiles are off on this instance)`)
+    else if (guild.nick === 'error' || guild.avatar === 'error') warn(`${line}${guild.detail ? ` (${guild.detail})` : ''}`)
+    else done(line)
+  }
+}
+
+async function stepInvite(ctx) {
+  step('Invite link')
+  let state = await ctx.setup.call('state.get')
+  if (!state.invite.url) {
+    warn(state.invite.error ?? 'the application id is unknown')
+    out('  The id is in Fluxer: User Settings → Applications → your application (Application ID).')
+    const applicationId = await ask('  Application id', { env: 'FLUXER_APPLICATION_ID' })
+    state = await ctx.setup.call('config.save', { applicationId })
+  }
+  out(`  ${state.invite.url}`)
+  out(`  Open it and add the bot to your server (permissions ${state.invite.permissions}).`)
+  return state
+}
+
+async function stepOwner(ctx, options, { fresh = false } = {}) {
+  step('Owner')
+  let owner = await ctx.setup.call('owner.status')
+  if (owner.users.length > 0 && !fresh) {
+    done(`owner ${owner.users.map((user) => user.name ?? user.id).join(', ')}`)
+    return owner
+  }
+  const claim = await ctx.setup.call('owner.claim')
+  out(`  Owner code: ${claim.code} (valid 10 minutes, works once)`)
+  out('  DM this code to the bot in Fluxer. A mention with the code in a channel works too, but everyone there sees it.')
+  if (!options.wait) {
+    out('  Rerun fluxer-setup after the DM to see the result.')
+    return owner
+  }
+  out('  Waiting for the DM… (Ctrl-C stops waiting; rerun to finish later)')
+  const before = owner.users.length
+  for (;;) {
+    await sleep(POLL_MS)
+    owner = await ctx.setup.call('owner.status')
+    if (owner.users.length > before) {
+      done(`paired with ${owner.users.map((user) => user.name ?? user.id).join(', ')}`)
+      return owner
+    }
+    if (!owner.claimPending) {
+      warn('the code expired or was used up by wrong tries; rerun for a new one')
+      return owner
+    }
+  }
+}
+
+async function saveAvatar(ctx) {
+  const avatar = await ctx.setup.call('identity.avatar')
+  if (!avatar?.dataUri) return null
+  const comma = avatar.dataUri.indexOf(',')
+  const folder = join(homedir(), 'Downloads')
+  await mkdir(folder, { recursive: true })
+  const file = join(folder, avatar.fileName)
+  await writeFile(file, Buffer.from(avatar.dataUri.slice(comma + 1), 'base64'))
+  return file
+}
+
+async function summary(ctx, options) {
+  const state = await ctx.setup.call('state.get')
+  const tool = await ownTool(ctx.orca, ctx.bot)
+  const automations = await findAutomations(ctx.orca, ctx.bot)
+  const mark = (ok) => (ok ? '✓' : '✗')
+  const row = (ok, label, text) => out(`  ${mark(ok)} ${label.padEnd(12)} ${text}`)
+  out('')
+  out(`Fluxer setup for ${ctx.bot.name}${options.environment ? ` on ${options.environment}` : ''}`)
+  row(state.connection.state === 'ready', 'Connection', state.connection.state === 'ready' ? `ready as ${state.connection.bot} (${state.config.serverUrl})` : state.connection.detail ?? state.connection.state)
+  const wired = automations.length > 0 && state.config.trigger === 'webhook' && state.config.webhookUrl !== '' && state.hasWebhookSecret
+  row(wired, 'Webhook', wired ? `"${automationName(ctx.bot)}", signed` : 'not wired; rerun fluxer-setup')
+  const signed = Boolean(tool.entry) && !tool.problem && state.mcp.clients > 0
+  row(signed, 'MCP sign-in', signed ? `"${TOOL_NAME}" tool signed in` : tool.problem ?? 'not signed in; rerun fluxer-setup')
+  row(state.owner.users.length > 0, 'Owner', state.owner.users.length > 0 ? state.owner.users.map((user) => user.name ?? user.id).join(', ') : 'none yet: admin tools are off; run fluxer-setup owner')
+  const guilds = state.identity.guilds
+  const identityOk = state.identity.status === 'ok' && guilds.every((guild) => guild.nick !== 'no-permission' && guild.nick !== 'error' && guild.avatar !== 'error')
+  row(identityOk, 'Identity', guilds.length ? guilds.map((guild) => `${guild.guildName}: name ${guild.nick}, avatar ${guild.avatar}`).join('; ') : state.identity.error ?? 'on no server yet')
+  const missing = []
+  if (guilds.some((guild) => guild.nick === 'no-permission')) missing.push('CHANGE_NICKNAME')
+  row(missing.length === 0, 'Permissions', missing.length ? `missing ${missing.join(', ')}; reinvite with the link below or give the bot's role these` : 'nothing missing that the setup can see')
+  if (guilds.some((guild) => guild.avatar === 'feature-off')) {
+    out('  ! Per-server profiles are off on this Fluxer instance, so the avatar shows only on the global profile.')
+  }
+  if (state.invite.url) out(`    Invite       ${state.invite.url}`)
+  const file = await saveAvatar(ctx).catch(() => null)
+  out('')
+  out(`Global profile, by hand: ${MANUAL_PROFILE}: set the name ${state.identity.targetName ?? ctx.bot.name}${file ? ` and upload ${file}` : ''}.`)
+  return state
+}
+
+// ---- commands ----
+
+async function install(ctx, options) {
+  const state = await stepConnection(ctx, options)
+  await stepWebhook(ctx, state)
+  await stepTool(ctx, options)
+  await stepIdentity(ctx)
+  await stepInvite(ctx)
+  await stepOwner(ctx, options)
+  await summary(ctx, options)
+}
+
+async function reset(ctx, options) {
+  const removed = []
+  for (const automation of await findAutomations(ctx.orca, ctx.bot)) {
+    await ctx.orca(['automations', 'remove', automation.id])
+    removed.push(`automation "${automation.name}"`)
+  }
+  const tool = await ownTool(ctx.orca, ctx.bot)
+  if (tool.entry) {
+    await ctx.orca(['bot', 'tools', 'rm', TOOL_NAME, '--bot', ctx.bot.name])
+    removed.push(`${ctx.bot.name}'s "${TOOL_NAME}" tool and its sign-in`)
+  }
+  const report = await ctx.setup.call('plugin.reset')
+  removed.push(...report.removed.map((item) => `plugin: ${item}`))
+  out(`Removed for ${ctx.bot.name}${options.environment ? ` on ${options.environment}` : ''}:`)
+  for (const item of removed) out(`  - ${item}`)
+  out('')
+  out('Kept: the Orca bot and the Fluxer application.')
+  out(`  To delete the Orca bot: in Orca open ${ctx.bot.name} → Bot settings → Delete bot.`)
+  out('  To delete the Fluxer application (and its token): Fluxer → User Settings → Applications → your application → Delete.')
+  out('  The Fluxer plugin stays installed; remove it with: orca plugin uninstall ' + ctx.plugin.pluginKey)
+}
+
+async function main() {
+  const options = parseArgs(process.argv.slice(2))
+  if (options.help) {
+    out(HELP)
+    return
+  }
+  const [command = 'install', sub] = options.words
+  if (!['install', 'status', 'owner', 'identity', 'reset'].includes(command)) {
+    throw new SetupError(`Unknown command ${command}. See fluxer-setup --help`)
+  }
+  const ctx = await context(options)
+  try {
+    if (command === 'install') await install(ctx, options)
+    else if (command === 'status') await summary(ctx, options)
+    else if (command === 'reset') await reset(ctx, options)
+    else if (command === 'identity') await stepIdentity(ctx)
+    else if (command === 'owner' && sub === 'status') {
+      const owner = await ctx.setup.call('owner.status')
+      out(owner.users.length ? `Owners: ${owner.users.map((user) => `${user.name ?? '?'} (${user.id})`).join(', ')}` : 'No owner yet: the admin tools are off.')
+      if (owner.claimPending) out('A pairing code is waiting for a DM.')
+    } else if (command === 'owner') await stepOwner(ctx, options, { fresh: true })
+  } finally {
+    ctx.close()
+  }
+}
+
+main().catch((error) => {
+  process.stderr.write(`fluxer-setup: ${error instanceof SetupError ? error.message : error?.stack ?? error}\n`)
+  process.exitCode = 1
+})

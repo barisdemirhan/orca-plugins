@@ -1,258 +1,143 @@
 # Fluxer için Orca eklentisi
 
-Bu eklenti, Orca içinden bir [Fluxer](https://fluxer.com) botuyla Slack'e benzer biçimde çalışmayı sağlar. Ajanlar Fluxer mesajlarını okuyup yazabilir ve tepki ekleyebilir. Bota bahsedildiğinde bir ajan uyanır ve yanıtını aynı konuya (thread) yazar.
+Bu eklenti bir [Fluxer](https://fluxer.com) botunu bir Orca botuna bağlar. Ajan Fluxer mesajlarını okur, yazar ve tepki ekler. Bottan bahsedildiğinde, botun mesajına yanıt verildiğinde ya da bota DM geldiğinde Orca botu uyanır ve yanıtını aynı konuya yazar. Bot, her Fluxer sunucusunda Orca botunun adını ve avatarını alır. Sahibi DM'den kanal açma, rol verme gibi yönetim işlerini de yaptırabilir.
 
-- Resmî Orca ≥ 1.4.299 ile çalışır; özel bir Orca derlemesi gerekmez.
-- Genel bir eklentidir: kişiye ya da sunucuya özel sabit içermez. Sunucu adresi ayarlanabilir; varsayılanı resmî Fluxer örneği `https://fluxer.com`'dur.
-- Eklenti kimliği `fluxer`, çalışma profili `trusted-worker`'dır.
+- Resmî Orca ≥ 1.4.299 ile çalışır. Eklenti kimliği `fluxer`, çalışma profili `trusted-worker`'dır.
+- Kişiye ya da sunucuya özel sabit içermez. Sunucu adresi ayarlanabilir; varsayılanı `https://fluxer.com`'dur.
+- Kurulum tek komutla yapılır: `fluxer-setup`. Panel gerekmez, bu yüzden penceresiz bir Orca sunucusunda (`orca serve`) da çalışır.
 
-## Kurulum
+## Kurulum (5 adım)
 
-Eklenti bir katalogdan ya da klasörden kurulur:
+Gerekenler: `orca` CLI'ı ve Node 18 ya da üstü. Uzak bir Orca sunucusu için o sunucuya `ssh` erişimi.
 
-- **Katalogdan:** Ayarlar → Eklentiler → ⋯ → **Katalog kaynakları…** altına kataloğun Git adresini ekleyin, ardından listeden **Fluxer**'ı kurun. Katalog adresi `https://github.com/barisdemirhan/orca-plugins.git`, dal `main`'dir (CLI'dan: `orca plugin catalog add barisdemirhan/orca-plugins`).
-- **Klasörden (geliştirme):** `orca plugin dev load <klasör>`
-- **Penceresiz bir Orca sunucusunda (`orca serve`):** masaüstü uygulaması uzak sunucudaki eklentinin panelini göstermez. Kurulum [Uzak sunucuda kurulum](#uzak-sunucuda-kurulum) bölümündeki kabuk komutlarıyla yapılır.
+**1. Fluxer'da bir uygulama açın.** Fluxer → User Settings → Applications → **New application**. Uygulamanın **Bot** bölümünden bot token'ını kopyalayın. Token'ı kimseyle paylaşmayın.
 
-Kurulumda Orca şu izinleri ister:
+**2. Orca'da bir bot açın** (örneğin `Hoshi`). Adı ve avatarı Fluxer'daki bota da geçer.
 
-| İzin | Neden |
+**3. Eklentiyi kurun.**
+
+```sh
+orca plugin catalog add barisdemirhan/orca-plugins
+orca plugin install barisdemirhan.fluxer      # Orca izin özetini ve parmak izini gösterir;
+                                              # onaylamak için aynı komutu --approve <parmak izi> ile yeniden çalıştırın
+```
+
+Katalog eklemeden doğrudan depodan da kurulabilir: `orca plugin install barisdemirhan/orca-plugins` (belirli bir dal ya da etiket için `…/orca-plugins@<ref>`). Uzak sunucu için komutlara `--environment <ad>` ekleyin.
+
+**4. Kurulum komutunu çalıştırın.**
+
+```sh
+curl -fsSLo fluxer-setup.mjs https://raw.githubusercontent.com/barisdemirhan/orca-plugins/main/plugins/fluxer/bin/fluxer-setup.mjs
+node fluxer-setup.mjs --bot Hoshi --server https://chat.example.com
+```
+
+Eklenti uzak bir Orca sunucusundaysa komutu kendi bilgisayarınızda şöyle çalıştırın: `node fluxer-setup.mjs --bot Hoshi --environment <ad> --ssh <sunucu>`. Komut eklentinin kurulum ucuna bir SSH tüneliyle ulaşır.
+
+Komut sırayla şunları yapar. Biten adımları atlar, yarım kalanı tamamlar; bu yüzden kesilirse aynı komutu yeniden çalıştırmak yeter.
+
+1. Bot token'ını **gizli girişle** ister, kaydeder ve Fluxer bağlantısını doğrular.
+2. Orca botuna `Fluxer · Hoshi` adlı `webhook.call` otomasyonunu ekler. Otomasyonun webhook adresini ve imza sırrını gizli girişle ister, eklentiye bağlar.
+3. Bota `fluxer` MCP aracını ekler ve oturumunu **yapıştırma gerektirmeden** açar.
+4. Botun adını ve avatarını Fluxer'daki her sunucuya uygular.
+5. Tek tıklık **davet bağlantısını** ve **sahip eşleştirme kodunu** yazar, sonra DM'i bekler.
+
+Sırlar ortam değişkenlerinden de okunabilir: `FLUXER_BOT_TOKEN`, `FLUXER_WEBHOOK_URL`, `FLUXER_WEBHOOK_SECRET`. Komut bunları hiçbir çıktıya, günlüğe ya da komut satırı argümanına yazmaz; yalnız eklentiye gönderir. Eklenti onları işletim sisteminin anahtar deposunda tutar.
+
+**5. Botu davet edin ve sahibi eşleştirin.** Davet bağlantısını açıp botu sunucunuza ekleyin. Ardından komutun yazdığı kodu (`ABCD-EFGH`) bota **DM** olarak gönderin. Komut DM'i görünce son özeti yazar: bağlantı, webhook, MCP oturumu, sahip, sunucu başına ad ve avatar, eksik izinler. `--no-wait` ile beklemeden çıkabilir, DM'den sonra komutu yeniden çalıştırıp özeti görebilirsiniz.
+
+Son olarak komut, botun genel profili için elle yapılacak tek adımı yazar ve avatar dosyasını `~/Downloads` klasörüne kaydeder: Fluxer → User Settings → Developer → Applications → botunuzun uygulaması → Bot profile.
+
+### Diğer komutlar
+
+| Komut | Ne yapar |
 | --- | --- |
-| `secrets:own` | Bot token'ı ve webhook imza sırrı işletim sisteminin anahtar deposunda tutulur. |
-| `storage:own` | Ayarlar, takip edilen konular ve MCP oturum bilgileri (token'lar yalnız SHA-256 karması olarak) saklanır. |
-| `agent:launch` | `agent.launch` yolunda bir ajan başlatmak için. |
-| `agent:read` | Ajan bittiğinde ✅ ya da ⚠️ tepkisi koymak için `agent.status.changed` olayı dinlenir. |
-| `workspace:read` | Panelde ajanın başlatılacağı çalışma alanını seçmek için. |
-| `notifications:show` | Token geçersiz olduğunda bildirim göstermek için. |
+| `fluxer-setup status --bot Hoshi` | Neyin kurulu, neyin eksik olduğunu gösterir. |
+| `fluxer-setup owner --bot Hoshi` | Yeni bir sahip eşleştirme kodu üretir. `owner status` sahipleri listeler. |
+| `fluxer-setup identity --bot Hoshi` | Orca botunun adını ve avatarını yeniden uygular. |
+| `fluxer-setup reset --bot Hoshi` | Kurulumun eklediği her şeyi kaldırır (aşağıda). |
 
-## Fluxer bot token'ı almak
+Hepsi `--environment <ad> --ssh <sunucu>` alır. `--setup-url` eklentinin kurulum adresini, `--plugin` birden fazla Fluxer eklentisi varsa eklenti anahtarını seçer.
 
-1. Fluxer'da **Kullanıcı ayarları → Uygulamalar (Applications)** bölümünden yeni bir uygulama oluşturun ve bir **bot** ekleyin.
-2. Bot token'ını kopyalayın. Token'ı kimseyle paylaşmayın.
-3. Botu sunucunuza davet edin. Botun okuyacağı ve yazacağı kanallarda şu izinleri olmalı: mesajları görme, mesaj geçmişini okuma, mesaj gönderme, konularda mesaj gönderme, dosya ekleme ve tepki ekleme.
+### Sıfırlama
 
-Kendi Fluxer sunucunuzu kullanıyorsanız bot o sunucuda oluşturulur. Eklenti API ve gateway adreslerini sunucunun `/.well-known/fluxer` adresinden bulur.
+`fluxer-setup reset --bot Hoshi` şunları kaldırır ve kaldırdıklarını listeler: `Fluxer · Hoshi` otomasyonu, botun `fluxer` aracı ve oturumu, eklentinin ayarları, bot token'ı, imza sırrı, MCP oturumları, sahipler ve bekleyen eşleştirme kodu.
 
-## Panel
+Orca botuna, Fluxer uygulamasına ve eklentinin kendisine dokunmaz. Onları silmek isterseniz:
 
-Panel sağ kenar çubuğunda **Fluxer** adıyla açılır. Durum çubuğundaki **Fluxer** öğesi bağlantı durumunu gösterir.
+- Orca botu: Orca'da bot → Bot settings → Delete bot.
+- Fluxer uygulaması (ve token'ı): Fluxer → User Settings → Applications → uygulama → Delete.
+- Eklenti: `orca plugin uninstall barisdemirhan.fluxer`.
 
-- **Bağlantı:** sunucu adresi, bot token'ı (Kaydet / Kaldır) ve yeniden bağlan düğmesi. Token, Orca'nın eklenti sırlarına (`secrets.set`) yazılır.
-- **Ajanı uyandır:** tetikleme yolu (aşağıda), DM'lere yanıt verme, diğer botları yok sayma, 👀/✅ tepkileri, isteğe bağlı kanal listesi ve isteğe bağlı DM kullanıcı listesi.
-- **Ajan erişimi (MCP):** yerel MCP adresi, eşleştirme kodu oluşturma ve tüm istemcilerin oturumunu kapatma.
+## Botun izinleri
 
-## Token erişimi ve güvenlik kararı
+Davet bağlantısı şu izinleri ister. `permissions` değeri: **`2251800149355601`**
 
-**Bot token'ı diske düz metin olarak yazılmaz.** Token yalnız Orca'nın eklenti sırlarında, yani işletim sisteminin anahtar deposunda tutulur (macOS Anahtar Zinciri, Windows DPAPI, Linux Secret Service). Orca'da anahtar deposu yoksa (`secrets.protection` = `unavailable`), eklenti token'ı kaydetmeyi reddeder ve panel bunu söyler.
-
-Ajanlar token'ı hiç görmez. Fluxer'a yalnız eklentinin worker'ı bağlanır. Ajanlar eklentinin yerel MCP sunucusunu kullanır:
-
-- Adres `http://127.0.0.1:39271/mcp`. Sunucu yalnız loopback'te dinler. `Host` ya da `Origin` başlığı loopback olmayan istekleri reddeder (DNS rebinding koruması).
-- Her `/mcp` çağrısı bir OAuth erişim token'ı ister. Sunucu kendi OAuth akışını yürütür: dinamik istemci kaydı, PKCE (S256) ve paneldeki tek kullanımlık **eşleştirme kodu**. Kod 10 dakika geçerlidir ve 5 hatalı denemede kilitlenir.
-- Erişim token'ları 1 saat, yenileme token'ları 30 gün geçerlidir. Diskte yalnız token'ların SHA-256 karmaları (eklenti deposunda) tutulur.
-
-Seçenek olarak düşünülen "token dosyası" yolu reddedildi. O yolda token diske düz metin yazılırdı ve her ajan Fluxer'a tam erişim kazanırdı.
-
-## MCP sunucusunu ajanlara açmak
-
-Manifest, `contributes.mcpServers` içinde `fluxer` adlı sunucuyu bildirir. Orca bu sunucuyu MCP listesine ekler. Varsayılan olarak sunucu bütün çalışma alanlarında açıktır.
-
-1. Panelde bir bot token'ı kaydedin. MCP sunucusu eklenti açılınca başlar, ama araçlar token olmadan "bağlı değil" yanıtı verir.
-2. İsterseniz Ayarlar → MCP sunucuları'nda `fluxer` sunucusunu belirli ajanlar ya da çalışma alanları için kapatın.
-3. **Orca botları için:** sunucuyu bir botun kullanması için o botun ayarlarında **Bot ayarları → Araçlar → host MCP sunucuları** anahtarını açın. Bu anahtar varsayılan olarak kapalıdır ve yalnız kullanıcı açabilir. Açıldığında hem bot sohbetleri hem de botun otomasyonları `fluxer_*` araçlarını alır. Bot, uyandırılmadan da (kendi sohbetinden ya da bir zamanlanmış otomasyondan) Fluxer'a yazabilir.
-4. **İlk bağlantı:** MCP istemcisi ajan değil Orca'dır. Orca sunucunun giriş istediğini görür ve sunucuyu Ayarlar → MCP sunucuları'nda **Oturum aç** ile işaretler. **Oturum aç**'a bastığınızda tarayıcıda eklentinin giriş sayfası açılır. Panelde **Eşleştirme kodu oluştur**'a basın, kodu bu sayfaya girin ve **Allow** deyin. Orca token'ı kendi tutar; ajanlara ve botlara yalnız Orca'nın aktarma adresi gider. Tarayıcısı olmayan bir sunucuda bu adım için [Uzak sunucuda kurulum](#uzak-sunucuda-kurulum) bölümüne bakın.
-
-Araçlar:
-
-| Araç | Ne yapar |
-| --- | --- |
-| `fluxer_find` | Son uyandırma mesajlarında ya da bir kanalın son 300 mesajında arar. |
-| `fluxer_read` | Bir mesajı ya da bir mesaj sayfasını (`before` / `after` / `around`) okur. |
-| `fluxer_post` | Kanala, konuya ya da DM'e yazar. `reply_to` ile yanıtlar, `thread_name` ile konu açar. 4000 karakteri aşan metni böler. Dosya ekler (mutlak yol, en çok 10 MB). |
-| `fluxer_react` | Tepki ekler ya da kaldırır. |
-| `fluxer_edit`, `fluxer_delete` | Yalnız botun kendi mesajlarını düzenler ya da siler. |
-| `fluxer_leave_thread` | Bir konudan ayrılır. Bot o konudaki mesajlarla artık uyanmaz. |
-
-39271 numaralı port başka bir uygulama tarafından kullanılıyorsa panel bunu hata olarak gösterir. Manifestteki adres sabit olduğundan port ayarlanamaz.
-
-## Uzak sunucuda kurulum
-
-Orca masaüstü uygulaması, bağlı olduğu uzak bir Orca sunucusundaki (`orca serve`) eklentilerin panelini göstermez. Bu sınır Orca'dadır, ayrıntısı [docs/upstream-issue-draft.md](docs/upstream-issue-draft.md) dosyasında. Bu yüzden eklenti, MCP sunucusuyla aynı loopback adresinde bir **kurulum ucu** sunar: `POST http://127.0.0.1:39271/setup`.
-
-- Uç, panelin yaptığı her işi yapar: `state.get`, `config.save`, `token.set`, `token.clear`, `webhookSecret.set`, `pairing.new`, `mcp.revokeAll`, `connection.restart`, `workspaces.list`. Buna ek olarak `oauth.approve` ile Orca'nın MCP girişini tarayıcı olmadan onaylar.
-- Uç yalnız `127.0.0.1` üzerinde, yalnız loopback `Host`/`Origin` başlıklı ve `Content-Type: application/json` olan istekleri kabul eder. Bu yüzden bir web sayfası ona istek gönderemez.
-- Her istek bir **kurulum kodu** ister. Kodu `POST /setup/code` üretir. Kod HTTP yanıtında dönmez, yalnız eklentinin günlüğüne yazılır. Günlüğü `orca plugin logs` ile yalnız Orca sunucusunun yöneticisi okur. Kod 10 dakika geçerlidir ve 5 hatalı denemeden sonra geçersiz olur.
-- Token ve imza sırrı istek gövdesinde gider, komut satırı argümanında değil. Eklenti bunları yalnız Orca eklenti sırlarına (`secrets.set`, işletim sisteminin anahtar deposu) yazar. Hiçbir yanıtta, hata iletisinde ya da günlükte yer almazlar. Sunucuda anahtar deposu yoksa (`secrets.protection` = `unavailable`) eklenti kaydetmeyi reddeder.
-
-Aşağıdaki adımlar uzak sunucunun kabuğunda çalışır (örneğin `ssh sunucu`). Komutlar bash içindir. Sır değerleri hiçbir komutta yer almaz: gizli `read -s` ile kabuk değişkenine okunur, kabuğun yerleşik `printf` komutuyla JSON'a yazılır ve borudan `curl --data-binary @-` ile gönderilir. Böylece değer ne bir sürecin argümanlarında (`ps`) ne kabuk geçmişinde ne de diskte görünür.
-
-**1. Eklentiyi kurun ya da güncelleyin.** Eklenti anahtarını `orca plugin list` gösterir (katalogdan kurulduysa `barisdemirhan.fluxer`).
-
-```bash
-orca plugin update barisdemirhan.fluxer   # ilk kurulum: orca plugin install ... (katalog)
-orca plugin list                          # Fluxer: enabled, 0.2.0
-```
-
-Güncellemeden sonra kurulum ucu yanıt vermezse eklentiyi kapatıp açın: `orca plugin disable barisdemirhan.fluxer`, ardından `orca plugin enable barisdemirhan.fluxer`.
-
-**2. Yardımcıyı tanımlayın ve kurulum kodunu alın.**
-
-```bash
-fluxer_setup() {  # $1: eylem, $2: girdi JSON'u (isteğe bağlı)
-  printf '{"code":"%s","action":"%s","input":%s}' "$FLUXER_SETUP_CODE" "$1" "${2:-null}" |
-    curl -sS -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:39271/setup
-  echo
-}
-curl -sS -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:39271/setup/code; echo
-orca plugin logs barisdemirhan.fluxer | grep 'Setup code' | tail -n 1
-read -rp 'Kurulum kodu: ' FLUXER_SETUP_CODE
-```
-
-**3. Sunucu adresi.**
-
-```bash
-fluxer_setup config.save '{"serverUrl":"https://fluxer.example.com"}'
-```
-
-**4. Bot token'ı (gizli giriş).**
-
-```bash
-read -rsp 'Bot token: ' FLUXER_T; echo
-fluxer_setup token.set "{\"token\":\"$FLUXER_T\"}"; unset FLUXER_T
-```
-
-**5. Tetikleme yolu.** İkisinden birini seçin.
-
-- `webhook.call` (Orca bot otomasyonu): adresi ve imza sırrını gizli girin.
-
-  ```bash
-  read -rsp 'Otomasyon webhook URL: ' FLUXER_W; echo
-  fluxer_setup config.save "{\"trigger\":\"webhook\",\"webhookUrl\":\"$FLUXER_W\"}"; unset FLUXER_W
-  read -rsp 'İmza sırrı (whsec_…): ' FLUXER_S; echo
-  fluxer_setup webhookSecret.set "{\"secret\":\"$FLUXER_S\"}"; unset FLUXER_S
-  ```
-
-  Otomasyon talimatlarına eklenecek metin `fluxer_setup state.get` yanıtındaki `automationPrompt` alanındadır.
-
-- `agent.launch` (bu sunucuda ajan başlat): çalışma alanını listeleyip seçin.
-
-  ```bash
-  fluxer_setup workspaces.list
-  fluxer_setup config.save '{"trigger":"agent","workspaceId":"<id>","agent":"claude"}'
-  ```
-
-**6. Bağlantı durumu.**
-
-```bash
-fluxer_setup state.get   # connection.state "ready" ve connection.bot, mcp.listening true olmalı
-```
-
-`jq` kuruluysa `fluxer_setup state.get | jq '{connection, hasToken, hasWebhookSecret, mcp}'` daha okunaklıdır. Bağlantıyı yeniden başlatmak için `fluxer_setup connection.restart` komutunu kullanın.
-
-**7. MCP girişi (ilk bağlantı).** MCP istemcisi Orca'dır. Orca girişi bir kez yapar ve token'ı kendi tutar; botlar ve ajanlar yalnız Orca'nın aktarma adresini alır. Uzak sunucuda tarayıcı olmadığı için giriş, masaüstü uygulamasının **yapıştırma** yoluyla tamamlanır:
-
-1. Masaüstünde uzak sunucuya bağlıyken Ayarlar → MCP sunucuları → `fluxer` → **Oturum aç**'a basın. Uzak bir hedefte Orca dönüş adresini yapıştırmanızı ister.
-2. Tarayıcıda `http://127.0.0.1:39271/oauth/authorize?...` adresi açılır. Bu adres uzak sunucunun loopback'idir, bu bilgisayardan açılmaz. Sayfa hata verse de **adres çubuğundaki tam adresi kopyalayın.**
-3. Sunucu kabuğunda girişi onaylayın:
-
-   ```bash
-   read -rp 'Giriş adresi: ' FLUXER_AUTH_URL
-   fluxer_setup oauth.approve "{\"authorizationUrl\":\"$FLUXER_AUTH_URL\"}"; unset FLUXER_AUTH_URL
-   ```
-
-4. Yanıttaki `redirect` adresini (`http://127.0.0.1:…/callback?code=…&state=…&iss=…`) masaüstündeki giriş penceresine yapıştırın. Kod 2 dakika geçerlidir, tek kullanımlıktır ve Orca'nın PKCE doğrulayıcısı olmadan işe yaramaz.
-
-Alternatif: Mac'te 39271 portu boşsa (bu Mac'te Fluxer eklentisi çalışmıyorsa) `ssh -N -L 39271:127.0.0.1:39271 sunucu` ile bir tünel açın. Tarayıcı bu durumda eklentinin giriş sayfasını gösterir. Eşleştirme kodunu `fluxer_setup pairing.new` yanıtındaki `mcp.pairingCode` alanından alın, **Allow** deyin ve tarayıcının vardığı adresi giriş penceresine yapıştırın.
-
-**8. Bir botun ilk MCP bağlantısı.** Masaüstünde Bot ayarları → Araçlar → **host MCP sunucuları** anahtarını açın. Bu anahtarı yalnız kullanıcı açabilir. Botun bir sonraki sohbeti ya da otomasyonu `fluxer_*` araçlarını Orca'nın aktarma adresi üzerinden alır. Bot ayrıca bir giriş yapmaz. Denemek için bota "fluxer_find ile son uyandırmaları listele" yazın.
-
-Kurulum bitince `unset FLUXER_SETUP_CODE` çalıştırın. Kod 10 dakika sonra zaten geçersiz olur.
-
-## Tetikleme yolları
-
-Bot şu durumlarda uyanır:
-
-- bottan bahsedildiğinde
-- botun mesajına yanıt verildiğinde
-- botun takip ettiği bir konuya yazıldığında
-- (açıksa) DM geldiğinde
-
-Bir dakikada en çok 30 uyandırma yapılır. Aynı mesaj iki kez işlenmez.
-
-### DM'leri belirli kişilere sınırlamak (`dmAllowedUsers`)
-
-DM'ler açıkken herkes botu DM ile uyandırabilir. `dmAllowedUsers` listesi doluysa yalnız listedeki Fluxer kullanıcılarının DM'leri botu uyandırır; diğer DM'ler sessizce yok sayılır. Liste boşsa (varsayılan) herkesin DM'i kabul edilir. Kanallardaki bahsetmeler ve yanıtlar bu listeden etkilenmez.
-
-Liste Fluxer kullanıcı kimliklerinden (yalnız rakam) oluşur. Kimliği Fluxer'da kullanıcının profilinden **Kimliği kopyala** ile alın (geliştirici modu açık olmalı). Panelde **Answer DMs only from these users** alanına virgülle ayırarak yazın, ya da kurulum ucuyla kaydedin:
-
-```bash
-fluxer_setup config.save '{"respondToDMs":true,"dmAllowedUsers":["123456789012345678","223456789012345678"]}'
-```
-
-Listeyi boşaltmak için `{"dmAllowedUsers":[]}` gönderin.
-
-### Varsayılan: Orca bot otomasyonu (`webhook.call`)
-
-> **Orca Cloud gerekir.** Bu yol Orca Cloud üzerinden çalışır. Orca'da oturum açmış olmanız gerekir ve her isteğin gövdesi (Fluxer mesajı ve yazarı) **bulutta 7 gün tutulur**. Mesajların buluta çıkmasını istemiyorsanız `agent.launch` yolunu seçin.
-
-1. Orca'da bir bot için `webhook.call` tetikli bir otomasyon oluşturun.
-2. Otomasyon kartındaki adresi paneldeki **Automation webhook URL** alanına yapıştırın.
-3. İsterseniz otomasyonun imza sırrını (`whsec_…`) **Signing secret** alanına girin. Eklenti o zaman istekleri Standard Webhooks biçiminde imzalar.
-4. Paneldeki **Instructions for the automation** metnini otomasyonun talimatlarına ekleyin. Metin, ajana webhook gövdesinin Fluxer olayı olduğunu ve yanıtı `fluxer_post` ile aynı konuya yazması gerektiğini söyler.
-5. Botta host MCP sunucuları anahtarını açın (yukarıda). Açılmazsa bot `fluxer_post` aracını alamaz ve yanıt veremez.
-
-### Seçenek: bu bilgisayarda ajan başlat (`agent.launch`)
-
-Bulut kullanılmaz. Her mesaj, seçilen çalışma alanında yeni bir ajan başlatır (claude, codex, gemini…). Bu ajan sade bir ajandır; kendi hafızası ve talimatları olan bir Orca botu değildir.
-
-Her iki yolda da ajana giden metin kanal, konu ve mesaj kimliklerini içerir. Ajana, yanıtını `fluxer_post` ile `reply_to` vererek aynı konuya yazması söylenir.
-
-### Tepkiler: 👀 ve ✅
-
-| Yol | 👀 (iletildi) | ✅ (yanıtlandı) | ⚠️ (ajan başarısız) |
-| --- | --- | --- | --- |
-| `agent.launch` | Tam | Tam: ajan `fluxer_post` ile yanıtladığında ya da ajan `done` durumuna geçtiğinde | Tam: `agent.status.changed` başarısızlık, iptal ya da kesinti bildirdiğinde |
-| `webhook.call` | Tam | Kısmi: yalnız otomasyonun ajanı bu eklentinin MCP sunucusundan `fluxer_post` çağırırsa | Yok: eklenti otomasyon çalıştırmasının sonucunu göremez |
-
-## Slack → Fluxer eklentisi karşılığı
-
-| Slack özelliği | Durum | Not |
+| İzin | Bit | Neden |
 | --- | --- | --- |
-| Kanal mesajlarını okuma | Çalışıyor | `fluxer_read`, `fluxer_find` |
-| Mesaj yazma, yanıtlama | Çalışıyor | `fluxer_post`; uzun metin 4000 karakterde bölünür |
-| Konu açma ve konuda yanıtlama | Çalışıyor | `thread_name` + `reply_to`; bot yazdığı konuyu takip eder |
-| Tepki ekleme/kaldırma | Çalışıyor | `fluxer_react` |
-| Kendi mesajını düzenleme/silme | Çalışıyor | `fluxer_edit`, `fluxer_delete` |
-| Dosya gönderme | Çalışıyor | Mutlak yol, en çok 10 MB |
-| Dosya indirme | Kısmi | Ek adresleri mesajla döner; eklenti dosyayı indirmez |
-| Bahsedilince uyanma, aynı konuda yanıt | Çalışıyor | İki tetikleme yolu var, yukarıda anlatılıyor |
-| DM | Çalışıyor | Panelden kapatılabilir |
-| Botun uyandırılmadan kanala yazması | Kısmi | Bot ayarlarında host MCP sunucuları anahtarı açılınca çalışır; anahtar varsayılan olarak kapalıdır |
-| Bir Orca botunun bulut olmadan yerinde uyanması | Kısmi | Bot yalnız `webhook.call` ile, yani Orca Cloud üzerinden uyanır; `agent.launch` sade bir ajan başlatır |
-| Botun yanıtının otomatik geri gönderilmesi | Kısmi | Orca botun yanıtını eklentiye iletmez; ajan `fluxer_post` çağırmalı |
-| Yazıyor… göstergesi | Eksik | Orca'dan konuşma durumu gelmiyor |
-| Sunucu genelinde arama | Eksik | Fluxer'ın arama API'si kullanılmıyor; `fluxer_find` son mesajlarda arar |
-| Slash komutları, etkileşimli düğmeler | Eksik | Kapsam dışı |
-| Birden fazla bot/hesap | Eksik | Eklenti tek bot token'ı tutar |
+| `VIEW_CHANNEL` | 10 | Uyandığı kanalları görmek |
+| `SEND_MESSAGES` | 11 | Yanıt yazmak |
+| `READ_MESSAGE_HISTORY` | 16 | Bağlamı ve yanıtları okumak (`fluxer_read`, `fluxer_find`) |
+| `ADD_REACTIONS` | 6 | 👀 ve ✅ tepkileri |
+| `ATTACH_FILES` | 15 | `fluxer_post` ile dosya göndermek |
+| `EMBED_LINKS` | 14 | Yanıtlardaki bağlantı önizlemeleri |
+| `CHANGE_NICKNAME` | 26 | Her sunucuda Orca botunun adını almak |
+| `MANAGE_CHANNELS` | 4 | Yönetim: kanal açmak ve düzenlemek |
+| `MANAGE_ROLES` | 28 | Yönetim: rol vermek ve almak |
+| `MANAGE_MESSAGES` | 13 | Yönetim: başkalarının mesajlarını silmek |
+| `PIN_MESSAGES` | 51 | Yönetim: mesaj sabitlemek ve kaldırmak |
+| `CREATE_INSTANT_INVITE` | 0 | Yönetim: davet oluşturmak |
 
-**Bot ajanları ve MCP (Orca 1.4.299 kaynağından):**
+Yönetim izinlerini vermek istemiyorsanız davet ekranında işaretlerini kaldırabilirsiniz; o zaman yalnız ilgili yönetim aracı çalışmaz ve hata hangi iznin eksik olduğunu söyler. Bit değerleri Fluxer'ın `packages/constants/src/ChannelConstants.ts` dosyasındaki `Permissions` tanımından alınmıştır.
 
-- Orca, `contributes.mcpServers` sunucularını kullanıcının MCP listesine ekler. Listedeki sunucu, aksi seçilmedikçe bütün çalışma alanlarında açıktır.
-- Bot sohbetleri ve bot otomasyonları sunucuları aynı yoldan alır (`sessionMcpLaunchTools`). Bir bot listedeki sunucuları ancak `bot.hostMcpServers` açıkken alır (`src/main/mcp-servers/session-mcp-launch.ts`).
-- Bu anahtarı yalnız kullanıcı Bot ayarları → Araçlar'dan açabilir. Ajanların ve CLI'ın çağrısı reddedilir.
-- Ayarlar → MCP sunucuları'nda "bot" diye bir hedef yoktur; botun ana klasörü sıradan bir klasör çalışma alanı olarak listelenir.
-- Bot otomasyonlarının da aynı yoldan geçtiği kaynaktan çıkarıldı; `webhook.call` kodu ayrıca izlenmedi.
-- Eklentinin anahtarı kendisi açması mümkün değil; bu bilinçli bir güvenlik sınırıdır.
+## Sahip ve yönetim araçları
 
-## Neden kendi Fluxer istemcimiz
+Sahip, botun yönetim araçlarını kullanabilen Fluxer kullanıcısıdır. Sahip yoksa yönetim araçları kapalıdır.
 
-[`@fluxerjs/core`](https://www.npmjs.com/package/@fluxerjs/core) incelendi ama kullanılmadı. 3.4.0 sürümü incelendi; 3.5.0, yerel npm ayarındaki yayın bekleme süresi yüzünden indirilemedi. Gerekçeler:
+- **Eşleştirme:** `fluxer-setup` (ya da `fluxer-setup owner`) tek kullanımlık bir kod üretir. Kod 10 dakika geçerlidir; 5 hatalı denemede geçersiz olur. Kodu doğru gönderen ilk kişi sahip olur ve DM izin listesine (`dmAllowedUsers`) eklenir. Kod beklenirken DM'ler yalnız eşleştirme için kullanılır ve kod hiçbir zaman ajana giden metne girmez.
+- **Kodu DM ile gönderin.** Bir kanalda bottan bahsederek göndermek de çalışır, ama o kanaldaki herkes kodu görür ve 10 dakika içinde sizden önce kullanabilir.
+- **Araçlar:** `fluxer_admin_list` (kanalları ve üyeleri listeler), `fluxer_channel_create`, `fluxer_channel_edit`, `fluxer_role_set`, `fluxer_pin`, `fluxer_message_remove`, `fluxer_invite_create`.
+- **Yetki:** Ajan bu araçları yalnız sahibin gönderdiği bir mesajla uyandığında kullanabilir. O uyandırmayla kısa ömürlü bir `admin_grant` gelir; izin o mesaja ve o yazara bağlıdır. Başka birinin mesajı, başka bir mesajın izni ya da süresi geçmiş bir izin reddedilir.
+- Fluxer bir işlemi 403 ile reddederse araç hangi iznin eksik olduğunu söyler.
 
-- Lisansı Apache-2.0, paketi 2,6 MB ve `ws` ile `undici` bağımlılıklarını getiriyor. Eklenti tek dosya olarak paketlenmek zorunda kalırdı.
-- Eklentinin ihtiyacı küçük. Gateway için HELLO, IDENTIFY, RESUME, heartbeat ve yeniden bağlanma, bunun dışında birkaç REST çağrısı yetiyor. Node 22'nin yerleşik `WebSocket` ve `fetch` API'leri bunları karşılıyor.
-- Kendi istemcimiz hız sınırlarını (rota başına ve genel 429, `retry_after`) ve yeniden denemeyi (yalnız idempotent istekler) eklentinin kurallarına göre uyguluyor. Testlerde sahte gateway ve sahte REST kolayca takılabiliyor.
+## Ad ve avatar
 
-Başka bir projeden kod kopyalanmadı. Olay biçimleri (`{op, d, s, t}`, `MESSAGE_CREATE`, `READY` …) `@fluxerjs/core` ile aynıdır. Fluxcord (MIT, © 2026 Jb Carreon) ve Fluxer bot şablonu (MIT, © 2026 fiend) yalnız okundu.
+Bot, `--bot` ile seçilen Orca botunun adını (`bot.json` içindeki `name`) ve avatarını (`avatar.png`) her Fluxer sunucusunda kendi sunucu profiline uygular.
+
+- Kurulumda, Orca botunun adı ya da avatarı değiştiğinde kendiliğinden ve `fluxer-setup identity` ile çalışır. Hiçbir şey değişmediyse Fluxer'a istek gitmez. Fluxer'ın 30 dakikada 25 avatar değişikliği sınırına uyulur.
+- Bir sunucuda `CHANGE_NICKNAME` izni yoksa ya da Fluxer örneğinde sunucu başına profil kapalıysa özet bunu söyler.
+- Botun genel profili API'yle değiştirilemez; elle: Fluxer → User Settings → Developer → Applications → botunuzun uygulaması → Bot profile.
+
+## Uyandırma ve DM'ler
+
+Bot şu durumlarda Orca botunu uyandırır: bottan bahsedildiğinde, botun mesajına yanıt verildiğinde, botun takip ettiği bir konuya yazıldığında ve DM geldiğinde. Dakikada en çok 30 uyandırma yapılır; aynı mesaj iki kez işlenmez.
+
+- **DM'ler:** `dmAllowedUsers` doluysa yalnız listedeki kullanıcıların DM'leri botu uyandırır. Liste boşsa herkesin DM'i kabul edilir. Sahip eşleşince listeye eklenir.
+- **`webhook.call` ve Orca Cloud:** Uyandırma Orca Cloud üzerinden gider. Her isteğin gövdesi (Fluxer mesajı ve yazarı) bulutta 7 gün tutulur. Bunu istemiyorsanız panelden `agent.launch` yolunu seçin; o yol bu bilgisayarda sade bir ajan başlatır, bir Orca botu değil.
+- Ajana yanıtını `fluxer_post` ile `reply_to` vererek aynı konuya yazması söylenir. 👀 iletildiğini, ✅ yanıtlandığını gösterir.
+
+Ajan araçları: `fluxer_find`, `fluxer_read`, `fluxer_post` (konu açma, 4000 karakterde bölme, en çok 10 MB dosya), `fluxer_react`, `fluxer_edit` ve `fluxer_delete` (yalnız botun kendi mesajları), `fluxer_leave_thread`.
+
+## Güvenlik
+
+- Bot token'ı ve imza sırrı yalnız işletim sisteminin anahtar deposunda tutulur (macOS Anahtar Zinciri, Windows DPAPI, Linux Secret Service). Anahtar deposu yoksa eklenti kaydetmeyi reddeder. Ajanlar token'ı hiç görmez.
+- MCP sunucusu ve kurulum ucu yalnız `127.0.0.1:39271` üzerinde dinler; loopback olmayan `Host` ya da `Origin` başlıklı istekleri reddeder. MCP çağrıları OAuth (PKCE) ister; diskte yalnız token karmaları tutulur.
+- Kurulum ucu her istekte bir kurulum kodu ister. Kod HTTP yanıtında dönmez, yalnız eklenti günlüğüne yazılır; `fluxer-setup` onu `orca plugin logs` ile okur ve hiçbir yere yazmaz. Kod 10 dakika geçerlidir, 5 hatalı denemede geçersiz olur.
+
+## Sorun giderme
+
+| Belirti | Çözüm |
+| --- | --- |
+| `The Fluxer plugin does not answer at …` | Eklenti kurulu ve açık mı: `orca plugin list`. Kapalıysa `orca plugin enable barisdemirhan.fluxer`. Eklenti uzak sunucudaysa `--environment` ile `--ssh` verin. |
+| `The plugin runs on <ad>; … Pass --ssh <host>` | Uzak sunucu için tünel gerekir: `--ssh <sunucu>` ekleyin ya da komutu o sunucuda çalıştırın. |
+| `no OS keyring` | Sunucuda anahtar deposu yok. Linux'ta Secret Service (örneğin `gnome-keyring`) kurun. |
+| `Fluxer did not connect: …` | Token yanlış ya da sunucu adresi hatalı. Komutu yeniden çalıştırın; yeni token'ı ister. `--server` adresini kontrol edin. |
+| `The setup code did not show up in the plugin log` | `orca plugin logs barisdemirhan.fluxer` çalışıyor mu bakın; eklentiyi `orca plugin restart barisdemirhan.fluxer` ile yeniden başlatın. |
+| `orca bot tools connect …` hata verdi | Komutu yeniden çalıştırın; yalnız oturum adımı tekrarlanır. |
+| Davet bağlantısı yok | Komut uygulama kimliğini (Application ID) sorar: Fluxer → User Settings → Applications → uygulama. `FLUXER_APPLICATION_ID` ile de verilebilir. |
+| Kodun süresi doldu ya da yanlış denemelerle düştü | `fluxer-setup owner --bot Hoshi` ile yeni kod alın. |
+| Özette `missing CHANGE_NICKNAME` | Botun rolüne izni verin ya da davet bağlantısıyla botu yeniden ekleyin; sonra `fluxer-setup identity`. |
+| Avatar yalnız genel profilde | Fluxer örneğinde sunucu başına profil kapalı; avatarı genel profile elle yükleyin. |
+| 39271 portu dolu | Başka bir uygulama portu kullanıyor; MCP adresi manifestte sabit olduğundan port değiştirilemez. |
 
 ## Geliştirme
 
@@ -260,20 +145,21 @@ Başka bir projeden kod kopyalanmadı. Olay biçimleri (`{op, d, s, t}`, `MESSAG
 npm install
 npx tsc -p .          # typecheck
 npx oxlint src        # lint
-orca plugin test .    # testler: sahte gateway ve sahte REST, ağa çıkmaz
+orca plugin test .    # testler: sahte Fluxer, sahte gateway ve PATH'te sahte orca; ağa çıkmaz
 orca plugin check .   # manifest denetimi ve panel senaryoları
 ```
 
-Testler gerçek bir Fluxer sunucusuna bağlanmaz ve gerçek token kullanmaz.
+`src/setup-cli.test.ts`, `fluxer-setup` komutunu uçtan uca dener: ilk kurulum, yarıda kesilip yeniden çalıştırma, sıfırlama ve sıfırlamadan sonra yeniden kurulum. Token, imza sırrı, webhook adresi ve kurulum kodunun hiçbir çıktıya, günlüğe ya da ajana giden metne sızmadığını da doğrular.
+
+Eklenti `@fluxerjs/core` yerine kendi küçük istemcisini kullanır: Node 22'nin yerleşik `WebSocket` ve `fetch` API'leri gateway ve REST için yetiyor, hız sınırları ve yeniden deneme eklentinin kurallarına göre uygulanıyor. Başka bir projeden kod kopyalanmadı.
 
 ## Bilinen sınırlar
 
 - MCP portu 39271 sabittir; çakışırsa sunucu başlamaz.
-- MCP sunucusunun OAuth akışı (eşleştirme kodlu giriş ve `oauth.approve`) canlı bir Orca'da denenmedi; yalnız testlerde gerçek HTTP üzerinden doğrulandı.
-- Uzak bir Orca sunucusunda panel görünmez; kurulum `/setup` ucuyla yapılır. Kurulum kodu eklenti günlüğüne yazılır, bu yüzden Orca sunucusunun günlüklerini okuyabilen herkes 10 dakika içinde onu kullanabilir.
+- Orca masaüstü uygulaması uzak sunucudaki eklentinin panelini göstermez ([docs/upstream-issue-draft.md](docs/upstream-issue-draft.md)); kurulum bu yüzden `fluxer-setup` ile yapılır.
+- Kurulum kodu eklenti günlüğüne yazılır; Orca sunucusunun günlüklerini okuyabilen biri onu 10 dakika içinde kullanabilir.
 - `webhook.call` yolunda mesaj gövdeleri 7 gün Orca Cloud'da kalır.
-- Botların eklenti araçlarını alması için her botta host MCP sunucuları anahtarı elle açılmalı.
-- Bir Orca botuna bulut olmadan mesaj iletmek için Orca'da yeni bir API gerekir: [docs/upstream-issue-draft.md](docs/upstream-issue-draft.md).
+- Eklenti tek bir bot token'ı tutar.
 
 ## Lisans
 
