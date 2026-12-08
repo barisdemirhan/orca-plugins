@@ -241,17 +241,55 @@ describe('worker', () => {
     assert.equal(w.host.callsOf('agent.launch').length, 0)
   })
 
+  test('dmAllowedUsers: a DM from a listed user wakes the agent, one from anyone else is dropped', async () => {
+    const { worker: w, sockets } = await start({
+      token: 'test-token',
+      config: { trigger: 'agent', workspaceId: 'ws-1', reactions: false, dmAllowedUsers: ['1'] }
+    })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    const dm = (id: string, authorId: string) => ({
+      id,
+      channel_id: '700',
+      guild_id: null,
+      channel_type: 1,
+      author: { id: authorId, username: `user${authorId}` },
+      content: 'hello'
+    })
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: dm('500', '2') })
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 3, d: dm('501', '1') })
+    await until(() => w.host.callsOf('agent.launch').length === 1, 'the allowed DM')
+    const launches = w.host.callsOf('agent.launch') as { prompt: string }[]
+    assert.match(launches[0]!.prompt, /"message_id": "501"/)
+    // lastWake is recorded once the launch answers, a moment after the call.
+    let state = await w.request('state.get')
+    for (let tries = 0; tries < 200 && state.lastWake === null; tries += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2))
+      state = await w.request('state.get')
+    }
+    assert.equal(state.lastWake?.messageId, '501')
+  })
+
   test('config.save refuses bad values and keeps the old config; good values are stored', async () => {
     const { worker: w } = await start()
     await assert.rejects(w.request('config.save', { webhookUrl: 'http://hooks.example.test/w' }), /https/)
     await assert.rejects(w.request('config.save', { serverUrl: 'ftp://chat.example.test' }), /http\(s\) URL/)
     await assert.rejects(w.request('config.save', { allowedChannels: ['general'] }), /digits/)
+    await assert.rejects(w.request('config.save', { dmAllowedUsers: ['@ayse'] }), /digits/)
+    await assert.rejects(w.request('config.save', { dmAllowedUsers: '1' as unknown as string[] }), /list/)
     await assert.rejects(w.request('webhookSecret.set', { secret: 'not-a-secret' }), /whsec_/)
     assert.deepEqual(w.host.data().storage.config, { serverUrl: SERVER })
 
-    const saved = await w.request('config.save', { trigger: 'agent', allowedChannels: ['200'], webhookUrl: WEBHOOK })
+    assert.deepEqual((await w.request('state.get')).config.dmAllowedUsers, [], 'empty by default')
+    const saved = await w.request('config.save', {
+      trigger: 'agent',
+      allowedChannels: ['200'],
+      dmAllowedUsers: ['1', '2'],
+      webhookUrl: WEBHOOK
+    })
     assert.equal(saved.config.trigger, 'agent')
     assert.deepEqual(saved.config.allowedChannels, ['200'])
+    assert.deepEqual(saved.config.dmAllowedUsers, ['1', '2'])
     const stored = w.host.data().storage.config as Record<string, unknown>
     assert.equal(stored.webhookUrl, WEBHOOK)
     assert.equal(stored.serverUrl, SERVER)

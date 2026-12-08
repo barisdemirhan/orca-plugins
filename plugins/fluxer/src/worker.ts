@@ -37,7 +37,7 @@ import {
 
 /** The manifest's `contributes.mcpServers` URL names this port; change both together. */
 export const MCP_PORT = 39271
-const VERSION = '0.2.0'
+const VERSION = '0.2.1'
 const OFFICIAL_ENDPOINTS: InstanceEndpoints = {
   api: 'https://fluxer.com/api',
   gateway: 'wss://gateway.fluxer.com'
@@ -76,6 +76,7 @@ export const DEFAULT_CONFIG: FluxerConfig = {
   respondToDMs: true,
   ignoreBots: true,
   allowedChannels: [],
+  dmAllowedUsers: [],
   reactions: true
 }
 
@@ -145,11 +146,16 @@ export function sanitizeConfig(raw: unknown): FluxerConfig {
     extraInstructions: text('extraInstructions', 4000),
     respondToDMs: flag('respondToDMs'),
     ignoreBots: flag('ignoreBots'),
-    allowedChannels: Array.isArray(input.allowedChannels)
-      ? input.allowedChannels.filter((id): id is string => typeof id === 'string' && /^[0-9]{1,20}$/.test(id)).slice(0, 100)
-      : [],
+    allowedChannels: idList(input.allowedChannels),
+    dmAllowedUsers: idList(input.dmAllowedUsers),
     reactions: flag('reactions')
   }
+}
+
+const ID_PATTERN = /^[0-9]{1,20}$/
+
+function idList(raw: unknown): string[] {
+  return Array.isArray(raw) ? raw.filter((id): id is string => typeof id === 'string' && ID_PATTERN.test(id)).slice(0, 100) : []
 }
 
 function parseOAuthState(raw: unknown): OAuthState {
@@ -412,7 +418,8 @@ class FluxerPlugin {
       respondToDMs: this.config.respondToDMs,
       ignoreBots: this.config.ignoreBots,
       followedThreads: this.followed,
-      allowedChannels: new Set(this.config.allowedChannels)
+      allowedChannels: new Set(this.config.allowedChannels),
+      dmAllowedUsers: new Set(this.config.dmAllowedUsers)
     })
     if (!wake || !this.recent.add(message.id)) {
       return
@@ -855,8 +862,14 @@ class FluxerPlugin {
     if (raw.webhookUrl && !isValidWebhookUrl(String(raw.webhookUrl))) {
       throw hostCode('invalid_params', 'The webhook URL must be https')
     }
-    if (Array.isArray(raw.allowedChannels) && raw.allowedChannels.some((id) => !/^[0-9]{1,20}$/.test(String(id)))) {
+    if (Array.isArray(raw.allowedChannels) && raw.allowedChannels.some((id) => !ID_PATTERN.test(String(id)))) {
       throw hostCode('invalid_params', 'Channel ids are digits only')
+    }
+    if (raw.dmAllowedUsers !== undefined && !Array.isArray(raw.dmAllowedUsers)) {
+      throw hostCode('invalid_params', 'dmAllowedUsers is a list of user ids')
+    }
+    if (Array.isArray(raw.dmAllowedUsers) && raw.dmAllowedUsers.some((id) => !ID_PATTERN.test(String(id)))) {
+      throw hostCode('invalid_params', 'User ids are digits only')
     }
     return sanitizeConfig({ ...raw, serverUrl })
   }

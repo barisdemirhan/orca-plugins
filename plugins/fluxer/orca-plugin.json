@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "fluxer",
   "name": "Fluxer",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Connects a Fluxer bot to Orca: agents read, post and react through MCP tools, and mentions, DMs and replies wake an agent.",
   "engines": {
     "orca": ">=1.4.276"

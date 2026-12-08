@@ -11,6 +11,7 @@ function config(overrides: Partial<FilterConfig> = {}): FilterConfig {
     ignoreBots: true,
     followedThreads: new Set(['300']),
     allowedChannels: new Set(),
+    dmAllowedUsers: new Set(),
     ...overrides
   }
 }
@@ -46,6 +47,18 @@ describe('classifyMessage', () => {
     assert.equal(kind(message({ guild_id: undefined, channel_type: undefined })), 'dm')
     assert.equal(kind(dm, config({ allowedChannels: new Set(['200']) })), 'dm')
     assert.equal(kind(dm, config({ respondToDMs: false })), null)
+  })
+
+  test('dmAllowedUsers lets only listed authors wake the bot by DM; an empty list lets everyone', () => {
+    const dmFrom = (authorId: string) =>
+      message({ guild_id: null, channel_type: 1, channel_id: '700', author: { id: authorId, username: 'x' } })
+    const allowed = config({ dmAllowedUsers: new Set(['1']) })
+    assert.equal(kind(dmFrom('1'), allowed), 'dm')
+    assert.equal(kind(dmFrom('2'), allowed), null)
+    assert.equal(kind(dmFrom('2')), 'dm')
+    assert.equal(kind(dmFrom('1'), config({ respondToDMs: false, dmAllowedUsers: new Set(['1']) })), null)
+    // The list is about DMs only: a mention in a channel from someone unlisted still wakes the bot.
+    assert.equal(kind(message({ author: { id: '2', username: 'x' }, content: '<@100> hi' }), allowed), 'mention')
   })
 
   test('a reply to the bot wakes it; a reply to someone else does not', () => {

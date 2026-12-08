@@ -38,7 +38,7 @@ Kendi Fluxer sunucunuzu kullanıyorsanız bot o sunucuda oluşturulur. Eklenti A
 Panel sağ kenar çubuğunda **Fluxer** adıyla açılır. Durum çubuğundaki **Fluxer** öğesi bağlantı durumunu gösterir.
 
 - **Bağlantı:** sunucu adresi, bot token'ı (Kaydet / Kaldır) ve yeniden bağlan düğmesi. Token, Orca'nın eklenti sırlarına (`secrets.set`) yazılır.
-- **Ajanı uyandır:** tetikleme yolu (aşağıda), DM'lere yanıt verme, diğer botları yok sayma, 👀/✅ tepkileri ve isteğe bağlı kanal listesi.
+- **Ajanı uyandır:** tetikleme yolu (aşağıda), DM'lere yanıt verme, diğer botları yok sayma, 👀/✅ tepkileri, isteğe bağlı kanal listesi ve isteğe bağlı DM kullanıcı listesi.
 - **Ajan erişimi (MCP):** yerel MCP adresi, eşleştirme kodu oluşturma ve tüm istemcilerin oturumunu kapatma.
 
 ## Token erişimi ve güvenlik kararı
@@ -178,6 +178,18 @@ Bot şu durumlarda uyanır:
 - (açıksa) DM geldiğinde
 
 Bir dakikada en çok 30 uyandırma yapılır. Aynı mesaj iki kez işlenmez.
+
+### DM'leri belirli kişilere sınırlamak (`dmAllowedUsers`)
+
+DM'ler açıkken herkes botu DM ile uyandırabilir. `dmAllowedUsers` listesi doluysa yalnız listedeki Fluxer kullanıcılarının DM'leri botu uyandırır; diğer DM'ler sessizce yok sayılır. Liste boşsa (varsayılan) herkesin DM'i kabul edilir. Kanallardaki bahsetmeler ve yanıtlar bu listeden etkilenmez.
+
+Liste Fluxer kullanıcı kimliklerinden (yalnız rakam) oluşur. Kimliği Fluxer'da kullanıcının profilinden **Kimliği kopyala** ile alın (geliştirici modu açık olmalı). Panelde **Answer DMs only from these users** alanına virgülle ayırarak yazın, ya da kurulum ucuyla kaydedin:
+
+```bash
+fluxer_setup config.save '{"respondToDMs":true,"dmAllowedUsers":["123456789012345678","223456789012345678"]}'
+```
+
+Listeyi boşaltmak için `{"dmAllowedUsers":[]}` gönderin.
 
 ### Varsayılan: Orca bot otomasyonu (`webhook.call`)
 

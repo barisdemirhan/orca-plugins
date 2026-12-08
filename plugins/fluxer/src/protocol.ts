@@ -16,6 +16,8 @@ export type FluxerConfig = {
   ignoreBots: boolean
   /** When non-empty, only these channel or thread ids wake the bot; DMs always do. */
   allowedChannels: string[]
+  /** When non-empty and DMs are on, only DMs from these Fluxer user ids wake the bot. */
+  dmAllowedUsers: string[]
   /** 👀 when a message is handed on, ✅ when answered, ⚠️ when the agent failed. */
   reactions: boolean
 }

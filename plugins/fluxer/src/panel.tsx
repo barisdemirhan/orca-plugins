@@ -32,6 +32,7 @@ const tokenDraft = atom('')
 const webhookDraft = atom<string | null>(null)
 const secretDraft = atom('')
 const channelsDraft = atom<string | null>(null)
+const dmUsersDraft = atom<string | null>(null)
 const instructionsDraft = atom<string | null>(null)
 
 async function run(action: () => Promise<FluxerState>): Promise<boolean> {
@@ -47,6 +48,10 @@ async function run(action: () => Promise<FluxerState>): Promise<boolean> {
 
 function save(patch: Partial<FluxerConfig>): Promise<boolean> {
   return run(() => plugin.request('config.save', patch))
+}
+
+function ids(value: string): string[] {
+  return value.split(/[\s,]+/).filter((id) => id !== '')
 }
 
 async function loadWorkspaces(): Promise<void> {
@@ -258,6 +263,7 @@ function AgentSettings({ current }: { current: FluxerState }) {
 function TriggerCard({ current }: { current: FluxerState }) {
   const config = current.config
   const channels = read(channelsDraft) ?? config.allowedChannels.join(', ')
+  const dmUsers = read(dmUsersDraft) ?? config.dmAllowedUsers.join(', ')
   return (
     <Card title="Wake an agent" description="Mentions of the bot, DMs, replies to it and threads it follows.">
       <Stack gap="md">
@@ -293,7 +299,7 @@ function TriggerCard({ current }: { current: FluxerState }) {
           placeholder="123456789012345678, …"
           onChange={(value) => set(channelsDraft, value)}
           onSubmit={(value) =>
-            void save({ allowedChannels: value.split(/[\s,]+/).filter((id) => id !== '') }).then(
+            void save({ allowedChannels: ids(value) }).then(
               (ok) => ok && set(channelsDraft, null)
             )
           }
@@ -302,12 +308,28 @@ function TriggerCard({ current }: { current: FluxerState }) {
           <Button
             variant="outline"
             onPress={() =>
-              void save({ allowedChannels: (read(channelsDraft) ?? '').split(/[\s,]+/).filter((id) => id !== '') }).then(
+              void save({ allowedChannels: ids(read(channelsDraft) ?? '') }).then(
                 (ok) => ok && set(channelsDraft, null)
               )
             }
           >
             Save channels
+          </Button>
+        ) : null}
+        <Input
+          label="Answer DMs only from these users (ids, comma separated; empty: everyone)"
+          value={dmUsers}
+          placeholder="123456789012345678, …"
+          disabled={!config.respondToDMs}
+          onChange={(value) => set(dmUsersDraft, value)}
+          onSubmit={(value) => void save({ dmAllowedUsers: ids(value) }).then((ok) => ok && set(dmUsersDraft, null))}
+        />
+        {read(dmUsersDraft) !== null ? (
+          <Button
+            variant="outline"
+            onPress={() => void save({ dmAllowedUsers: ids(read(dmUsersDraft) ?? '') }).then((ok) => ok && set(dmUsersDraft, null))}
+          >
+            Save DM users
           </Button>
         ) : null}
         {current.lastWake ? (
