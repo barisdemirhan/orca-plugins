@@ -1,0 +1,58 @@
+{
+  "catalogVersion": 2,
+  "name": "barisdemirhan Orca eklentileri",
+  "owner": "barisdemirhan",
+  "plugins": [
+    {
+      "id": "barisdemirhan.fluxer",
+      "source": {
+        "kind": "git",
+        "url": "https://github.com/barisdemirhan/orca-plugins.git",
+        "ref": "main",
+        "path": "plugins/fluxer"
+      },
+      "description": "Fluxer botuyla Slack benzeri çalışma: mesaj okuma ve yazma, tepkiler, bahsedilince ajanı uyandırma.",
+      "categories": [
+        "chat",
+        "integrations"
+      ],
+      "releases": [
+        {
+          "version": "0.1.0",
+          "commit": "b8b4bbdc0f196ef3b472f946c008ea2bfef22207",
+          "contentHash": "46c5cfe8cd92ce71da987c398b6d4cb1b8815a5b0e388989743ff58fcf1f1716",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.276",
+          "name": "Fluxer",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "Fluxer"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Fluxer"
+            },
+            {
+              "kind": "mcpServers",
+              "name": "fluxer",
+              "detail": "http://127.0.0.1:39271/mcp"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "secrets:own",
+            "agent:launch",
+            "agent:read",
+            "workspace:read",
+            "notifications:show"
+          ]
+        }
+      ]
+    }
+  ]
+}
