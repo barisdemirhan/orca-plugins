@@ -20,6 +20,10 @@ export type FluxerConfig = {
   dmAllowedUsers: string[]
   /** 👀 when a message is handed on, ✅ when answered, ⚠️ when the agent failed. */
   reactions: boolean
+  /** The Orca bot (name or id) whose name and avatar the Fluxer bot takes; empty: no sync. */
+  orcaBot: string
+  /** A PNG or JPEG on this host used as the avatar instead of the Orca bot's (needed for mascots). */
+  avatarPath: string
 }
 
 export type ConnectionState =
@@ -62,10 +66,43 @@ export type FluxerState = {
   followedThreads: number
   /** What to paste into the Orca automation's instructions (webhook path). */
   automationPrompt: string
+  identity: IdentityState
+}
+
+/** Per server: did the nickname and avatar take? Read back with GET after every write. */
+export type IdentityGuild = {
+  guildId: string
+  guildName: string
+  nick: 'applied' | 'no-permission' | 'unverified' | 'error' | 'unchanged'
+  avatar: 'applied' | 'feature-off' | 'unverified' | 'error' | 'unchanged' | 'none'
+  detail: string | null
+}
+
+export type IdentityState = {
+  /** off: no Orca bot chosen; ok: last sync finished; error: see `error`. */
+  status: 'off' | 'syncing' | 'ok' | 'error'
+  orcaBot: string | null
+  targetName: string | null
+  /** Where the avatar comes from: the Orca bot's upload, avatarPath, an Orca mascot (no image), or none. */
+  avatarSource: 'upload' | 'path' | 'mascot' | 'none'
+  avatarNote: string | null
+  /** Where the avatar file is on the plugin's host. */
+  avatarFile: string | null
+  /** Whether the Fluxer account's own name already equals the target name. */
+  accountNameMatches: boolean | null
+  /** Bot tokens cannot change the account name and avatar; this says where to do it by hand. */
+  manualStep: string
+  guilds: IdentityGuild[]
+  syncedAt: number | null
+  error: string | null
+  retryAt: number | null
 }
 
 /** What `POST /setup` can run: the panel's requests, plus approving an MCP sign-in. */
-export type SetupAction = keyof import('orca').PluginRequests | 'oauth.approve'
+export type SetupAction = keyof import('orca').PluginRequests | 'oauth.approve' | 'identity.avatar'
+
+/** The avatar file, so a setup command on another machine can save it for the manual step. */
+export type IdentityAvatar = { fileName: string; dataUri: string } | null
 
 export type WorkspaceChoice = { id: string; name: string; project: string | null }
 
@@ -83,6 +120,8 @@ declare module 'orca' {
     'mcp.revokeAll': { output: FluxerState }
     'connection.restart': { output: FluxerState }
     'workspaces.list': { output: { workspaces: WorkspaceChoice[] } }
+    /** Reads the Orca bot's name and avatar again and applies them on every Fluxer server. */
+    'identity.sync': { output: FluxerState }
   }
   interface PluginPanelEvents {
     'state.changed': FluxerState

@@ -1,4 +1,7 @@
 import { createHash, createHmac } from 'node:crypto'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, assert, describe, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { SocketLike, Timers } from './fluxer/gateway'
 import type { FetchLike } from './fluxer/instance'
@@ -33,6 +36,13 @@ class FakeSocket implements SocketLike {
 
 type Request = { url: string; method: string; headers: Record<string, string>; body: string | undefined }
 
+/** Extra routes a test adds to the fake Fluxer; null falls through to the defaults. */
+let routes: ((url: URL, method: string, body: string | undefined) => Response | null) | null = null
+/** What the worker reads as ~/.orca/bots. */
+let botsDir = '/nonexistent/orca-bots'
+/** Every timer the worker set, so a test can fire one by hand. */
+let scheduled: { fn: () => void; ms: number }[] = []
+
 /** Fake network: only *.example.test answers, so nothing can reach a real server. */
 function fakeNetwork() {
   const requests: Request[] = []
@@ -52,6 +62,10 @@ function fakeNetwork() {
     if (input === `${SERVER}/.well-known/fluxer`) {
       return Response.json({ endpoints: { api: `${SERVER}/api`, gateway: 'wss://gateway.example.test' } })
     }
+    const extra = routes?.(url, method, typeof init?.body === 'string' ? init.body : undefined)
+    if (extra) {
+      return extra
+    }
     if (input === `${SERVER}/api/v1/users/@me`) {
       return Response.json({ id: '100', username: 'orcabot', bot: true })
     }
@@ -63,7 +77,15 @@ function fakeNetwork() {
     }
     return Response.json({ message: 'not found' }, { status: 404 })
   }
-  const timers: Timers = { setTimeout: () => 0, clearTimeout: () => {}, now: () => NOW }
+  let slept = 0
+  const timers: Timers = {
+    setTimeout: (fn, ms) => {
+      scheduled.push({ fn, ms })
+      return scheduled.length
+    },
+    clearTimeout: () => {},
+    now: () => NOW
+  }
   configureRuntime({
     port: 0,
     fetch,
@@ -73,8 +95,10 @@ function fakeNetwork() {
       return socket
     },
     timers,
-    clock: { now: () => NOW, sleep: async () => {} },
-    random: () => 0.5
+    // Sleeping moves the clock, so the REST limiter's waits end the way they do for real.
+    clock: { now: () => NOW + slept, sleep: async (ms) => void (slept += Math.max(1, ms)) },
+    random: () => 0.5,
+    orcaBotsDir: botsDir
   })
   return { requests, sockets }
 }
@@ -135,6 +159,171 @@ afterEach(async () => {
   await mounted?.deactivate()
   mounted = null
   configureRuntime()
+  routes = null
+  scheduled = []
+  if (botsDir.startsWith(tmpdir())) {
+    await rm(botsDir, { recursive: true, force: true })
+  }
+  botsDir = '/nonexistent/orca-bots'
+})
+
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4])
+
+async function hoshiOnDisk(): Promise<void> {
+  botsDir = await mkdtemp(join(tmpdir(), 'fluxer-bots-'))
+  await mkdir(join(botsDir, 'hoshi'))
+  await writeFile(join(botsDir, 'hoshi', 'bot.json'), JSON.stringify({ id: 'h-1', name: 'Hoshi', avatar: 'upload:x' }))
+  await writeFile(join(botsDir, 'hoshi', 'avatar.png'), PNG)
+}
+
+/** One server; the member keeps what a write sends unless `drop` says Fluxer drops it. */
+function guildRoutes(options: { dropAvatar?: boolean; dropNick?: boolean; limited?: boolean } = {}) {
+  const member: { nick: string | null; avatar: string | null } = { nick: null, avatar: null }
+  const patches: string[] = []
+  routes = (url, method, body) => {
+    if (url.pathname === '/api/v1/users/@me/guilds') {
+      return Response.json([{ id: '900', name: 'Pars' }])
+    }
+    if (url.pathname !== '/api/v1/guilds/900/members/@me') {
+      return null
+    }
+    if (method === 'PATCH') {
+      if (options.limited) {
+        return Response.json({ retry_after: 5, global: false }, { status: 429 })
+      }
+      const sent = JSON.parse(body ?? '{}') as { nick?: string; avatar?: string }
+      patches.push(Object.keys(sent).sort().join(','))
+      if (sent.nick && !options.dropNick) member.nick = sent.nick
+      if (sent.avatar && !options.dropAvatar) member.avatar = 'avatar-hash'
+    }
+    return Response.json(member)
+  }
+  return { member, patches }
+}
+
+describe('identity sync', () => {
+  test('on connect the Fluxer bot takes the Orca bot name and avatar per server, read back before it counts', async () => {
+    await hoshiOnDisk()
+    const fluxer = guildRoutes({ dropAvatar: true })
+    const { worker: w, sockets } = await start({ token: 'test-token', config: { orcaBot: 'hoshi' } })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    let state = await w.request('state.get')
+    for (let tries = 0; tries < 200 && state.identity.status !== 'ok'; tries += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2))
+      state = await w.request('state.get')
+    }
+    const identity = state.identity
+    assert.equal(identity.status, 'ok')
+    assert.equal(identity.targetName, 'Hoshi')
+    assert.equal(identity.avatarSource, 'upload')
+    assert.equal(identity.accountNameMatches, false)
+    assert.deepEqual(identity.guilds, [
+      { guildId: '900', guildName: 'Pars', nick: 'applied', avatar: 'feature-off', detail: null }
+    ])
+    assert.deepEqual(fluxer.patches, ['avatar,nick'])
+
+    assert.match(identity.manualStep, /Developer → Applications → .* Bot profile: username Hoshi and avatar .*avatar\.png/)
+
+    // Reconnect-style sync with nothing changed: no write at all.
+    await w.request('config.save', { orcaBot: 'hoshi' })
+    assert.deepEqual(fluxer.patches, ['avatar,nick'])
+
+    // The manual command reads the member: the nickname is already right, so only the dropped
+    // avatar is tried again.
+    const again = await w.request('identity.sync')
+    assert.deepEqual(fluxer.patches, ['avatar,nick', 'avatar'])
+    assert.equal(again.identity.guilds[0]!.nick, 'applied')
+    assert.equal(again.identity.guilds[0]!.avatar, 'feature-off')
+
+    const stored = JSON.stringify(w.host.data().storage)
+    assert.equal(stored.includes('test-token'), false)
+    assert.equal(w.logs.join('\n').includes('test-token'), false)
+  })
+
+  test('429 retries at most three times, then waits for a manual sync', async () => {
+    await hoshiOnDisk()
+    guildRoutes({ limited: true })
+    const { worker: w, sockets } = await start({ token: 'test-token', config: { orcaBot: 'Hoshi' } })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    const first = await w.request('identity.sync')
+    assert.equal(first.identity.status, 'error')
+    assert.match(first.identity.error!, /rate limit/)
+    assert.notEqual(first.identity.retryAt, null)
+    for (let round = 0; round < 5; round += 1) {
+      const retry = scheduled.filter((timer) => timer.ms === 5000)
+      scheduled = scheduled.filter((timer) => timer.ms !== 5000)
+      retry.forEach((timer) => timer.fn())
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    const last = await w.request('state.get')
+    assert.match(last.identity.error!, /kept rate limiting/)
+    assert.equal(last.identity.retryAt, null)
+    assert.equal(scheduled.filter((timer) => timer.ms === 5000).length, 0, 'no retry is left scheduled')
+  })
+
+  test('a renamed Orca bot or a new avatarRevision is picked up by the poll; an unchanged one sends nothing', async () => {
+    await hoshiOnDisk()
+    const fluxer = guildRoutes()
+    const { worker: w, sockets, requests } = await start({ token: 'test-token', config: { orcaBot: 'hoshi' } })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    await w.request('identity.sync')
+    assert.deepEqual(fluxer.patches, ['avatar,nick'])
+    const poll = () => {
+      const timers = scheduled.filter((timer) => timer.ms === 60_000)
+      scheduled = scheduled.filter((timer) => timer.ms !== 60_000)
+      timers.forEach((timer) => timer.fn())
+      return new Promise((resolve) => setTimeout(resolve, 30))
+    }
+    const before = requests.length
+    await poll()
+    assert.equal(requests.length, before, 'nothing changed, so no request went to Fluxer')
+
+    await writeFile(join(botsDir, 'hoshi', 'bot.json'), JSON.stringify({ id: 'h-1', name: 'Hoshi2', avatar: 'upload:x', avatarRevision: 1 }))
+    await poll()
+    let state = await w.request('state.get')
+    for (let tries = 0; tries < 100 && state.identity.targetName !== 'Hoshi2'; tries += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      state = await w.request('state.get')
+    }
+    assert.equal(fluxer.member.nick, 'Hoshi2')
+    assert.deepEqual(fluxer.patches, ['avatar,nick', 'nick'], 'the avatar bytes did not change, so only the name is sent')
+
+    await writeFile(join(botsDir, 'hoshi', 'avatar.png'), Buffer.concat([PNG, Buffer.from([9])]))
+    await writeFile(join(botsDir, 'hoshi', 'bot.json'), JSON.stringify({ id: 'h-1', name: 'Hoshi2', avatar: 'upload:x', avatarRevision: 2 }))
+    await poll()
+    await until(() => fluxer.patches.length === 3, 'the avatar write')
+    assert.deepEqual(fluxer.patches, ['avatar,nick', 'nick', 'avatar'])
+  })
+
+  test('without CHANGE_NICKNAME the state says so', async () => {
+    await hoshiOnDisk()
+    const fluxer = guildRoutes({ dropNick: true })
+    const { worker: w, sockets } = await start({ token: 'test-token', config: { orcaBot: 'hoshi' } })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    const state = await w.request('identity.sync')
+    assert.equal(state.identity.guilds[0]!.nick, 'no-permission')
+    assert.equal(state.identity.guilds[0]!.avatar, 'applied')
+    assert.equal(fluxer.member.nick, null)
+  })
+
+  test('identity.avatar hands the avatar file to a setup command on another machine', async () => {
+    await hoshiOnDisk()
+    guildRoutes()
+    const { worker: w } = await start({ token: 'test-token', config: { orcaBot: 'hoshi' } })
+    const code = await setupCode(w)
+    const answer = await post(w, '/setup', { code, action: 'identity.avatar' })
+    assert.equal(answer.status, 200)
+    assert.equal(answer.json.fileName, 'Hoshi-fluxer-avatar.png')
+    assert.equal(answer.json.dataUri, `data:image/png;base64,${PNG.toString('base64')}`)
+  })
+
+  test('no Orca bot chosen: identity is off and nothing is written', async () => {
+    const fluxer = guildRoutes()
+    const { worker: w } = await start({ token: 'test-token' })
+    const state = await w.request('identity.sync')
+    assert.equal(state.identity.status, 'off')
+    assert.deepEqual(fluxer.patches, [])
+  })
 })
 
 describe('worker', () => {

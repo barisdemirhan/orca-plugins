@@ -2,6 +2,8 @@
 // replies and followed threads, and serves the Fluxer MCP tools on 127.0.0.1.
 import { randomInt } from 'node:crypto'
 import { readFile, realpath, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import { classifyMessage, RecentIds } from './filter'
 import { FluxerGateway, realTimers, type GatewayState, type SocketFactory, type SocketLike, type Timers } from './fluxer/gateway'
@@ -14,6 +16,7 @@ import {
 } from './fluxer/instance'
 import { realClock, SlidingWindow, type Clock } from './fluxer/rate-limit'
 import { FluxerHttpError, FluxerRest } from './fluxer/rest'
+import { emptyIdentity, manualStep, readOrcaBot, syncGuilds, type AppliedMap, type OrcaBotIdentity } from './identity'
 import { isThreadChannel, type FluxerChannel, type FluxerUser, type MessageCreateEvent } from './fluxer/types'
 import { emptyOAuthState, OAuthServer, safeEqual, type HttpAnswer, type OAuthState } from './mcp/oauth'
 import { McpHttpServer } from './mcp/server'
@@ -22,6 +25,8 @@ import type {
   ConnectionState,
   FluxerConfig,
   FluxerState,
+  IdentityAvatar,
+  IdentityState,
   LastWake,
   SetupAction,
   WorkspaceChoice
@@ -37,7 +42,7 @@ import {
 
 /** The manifest's `contributes.mcpServers` URL names this port; change both together. */
 export const MCP_PORT = 39271
-const VERSION = '0.2.1'
+const VERSION = '0.3.0'
 const OFFICIAL_ENDPOINTS: InstanceEndpoints = {
   api: 'https://fluxer.com/api',
   gateway: 'wss://gateway.fluxer.com'
@@ -54,6 +59,8 @@ const SETUP_TTL_MS = 10 * 60 * 1000
 const SETUP_CODE_COOLDOWN_MS = 5_000
 const MAX_SETUP_FAILURES = 5
 const RETRY_MS = 30_000
+const IDENTITY_POLL_MS = 60_000
+const IDENTITY_MAX_RETRIES = 3
 const EYES = '👀'
 const DONE = '✅'
 const FAILED = '⚠️'
@@ -63,7 +70,8 @@ const KEY = {
   oauth: 'oauth',
   followed: 'followedThreads',
   token: 'botToken',
-  webhookSecret: 'webhookSecret'
+  webhookSecret: 'webhookSecret',
+  identity: 'identity'
 } as const
 
 export const DEFAULT_CONFIG: FluxerConfig = {
@@ -77,7 +85,9 @@ export const DEFAULT_CONFIG: FluxerConfig = {
   ignoreBots: true,
   allowedChannels: [],
   dmAllowedUsers: [],
-  reactions: true
+  reactions: true,
+  orcaBot: '',
+  avatarPath: ''
 }
 
 export type Runtime = {
@@ -88,6 +98,8 @@ export type Runtime = {
   clock: Clock
   random: () => number
   readUpload: (path: string) => Promise<Uint8Array>
+  /** Where the Orca bots of this host live (`~/.orca/bots`). */
+  orcaBotsDir: string
 }
 
 async function readUpload(path: string): Promise<Uint8Array> {
@@ -116,7 +128,8 @@ function defaultRuntime(): Runtime {
     timers: realTimers,
     clock: realClock,
     random: Math.random,
-    readUpload
+    readUpload,
+    orcaBotsDir: join(homedir(), '.orca', 'bots')
   }
 }
 
@@ -148,7 +161,9 @@ export function sanitizeConfig(raw: unknown): FluxerConfig {
     ignoreBots: flag('ignoreBots'),
     allowedChannels: idList(input.allowedChannels),
     dmAllowedUsers: idList(input.dmAllowedUsers),
-    reactions: flag('reactions')
+    reactions: flag('reactions'),
+    orcaBot: text('orcaBot', 100).trim(),
+    avatarPath: text('avatarPath', 1000).trim()
   }
 }
 
@@ -156,6 +171,18 @@ const ID_PATTERN = /^[0-9]{1,20}$/
 
 function idList(raw: unknown): string[] {
   return Array.isArray(raw) ? raw.filter((id): id is string => typeof id === 'string' && ID_PATTERN.test(id)).slice(0, 100) : []
+}
+
+type StoredIdentity = { state: IdentityState; applied: AppliedMap; fingerprint: string | null }
+
+function parseIdentity(raw: unknown): StoredIdentity {
+  const stored = (typeof raw === 'object' && raw !== null ? raw : {}) as Partial<StoredIdentity>
+  const state = typeof stored.state === 'object' && stored.state !== null ? stored.state : null
+  return {
+    state: state ? { ...emptyIdentity(), ...state, retryAt: null, status: state.status === 'syncing' ? 'error' : state.status } : emptyIdentity(),
+    applied: typeof stored.applied === 'object' && stored.applied !== null ? stored.applied : {},
+    fingerprint: typeof stored.fingerprint === 'string' ? stored.fingerprint : null
+  }
 }
 
 function parseOAuthState(raw: unknown): OAuthState {
@@ -202,6 +229,11 @@ class FluxerPlugin {
   private readonly channelTypes = new Map<string, number>()
   private lastWake: LastWake | null = null
   private lastStatusKey = ''
+  private identity: StoredIdentity = parseIdentity(null)
+  private identityChain: Promise<void> = Promise.resolve()
+  private identityPollTimer: unknown = null
+  private identityRetryTimer: unknown = null
+  private identityRetries = 0
   private stopped = false
   private readonly tools
 
@@ -232,6 +264,8 @@ class FluxerPlugin {
     this.protection = await this.readProtection()
     this.token = await this.safeSecret(KEY.token)
     this.webhookSecret = await this.safeSecret(KEY.webhookSecret)
+    this.identity = parseIdentity(await this.orca.storage.get(KEY.identity))
+    this.scheduleIdentityPoll()
     // Always listening: /setup must work before there is a token, and Orca checks the MCP
     // server's sign-in as soon as the plugin is on. Tools answer "not connected" until then.
     await this.ensureMcp()
@@ -244,6 +278,11 @@ class FluxerPlugin {
 
   async stop(): Promise<void> {
     this.stopped = true
+    for (const timer of [this.identityPollTimer, this.identityRetryTimer]) {
+      if (timer !== null) runtime.timers.clearTimeout(timer)
+    }
+    this.identityPollTimer = null
+    this.identityRetryTimer = null
     this.disconnect()
     await this.mcp?.stop()
     this.mcp = null
@@ -280,6 +319,7 @@ class FluxerPlugin {
         onState: (state, detail) => this.onGatewayState(state, detail)
       })
       this.gateway.start()
+      void this.syncIdentity()
     } catch (error) {
       if (generation !== this.generation || this.stopped) {
         return
@@ -604,6 +644,132 @@ class FluxerPlugin {
     this.publish()
   }
 
+  // ---- identity: the Orca bot's name and avatar on Fluxer ----
+
+  /** Runs one sync after any running one; the panel and /setup await it. */
+  private syncIdentity(manual = false): Promise<void> {
+    this.identityChain = this.identityChain
+      .then(() => this.runIdentitySync(manual))
+      .catch((error: unknown) => this.orca.log(`identity: ${describe(error)}`))
+    return this.identityChain
+  }
+
+  private async runIdentitySync(manual: boolean): Promise<void> {
+    if (this.stopped) {
+      return
+    }
+    if (manual) {
+      this.identityRetries = 0
+      if (this.identityRetryTimer !== null) {
+        runtime.timers.clearTimeout(this.identityRetryTimer)
+        this.identityRetryTimer = null
+      }
+    }
+    const wanted = this.config.orcaBot
+    if (wanted === '') {
+      this.identity = { state: emptyIdentity(), applied: {}, fingerprint: null }
+      await this.saveIdentity()
+      return
+    }
+    const base = this.identity.state
+    let bot: OrcaBotIdentity
+    try {
+      bot = await readOrcaBot(runtime.orcaBotsDir, wanted, this.config.avatarPath)
+    } catch (error) {
+      this.identity.state = { ...base, status: 'error', orcaBot: wanted, error: describe(error), retryAt: null }
+      await this.saveIdentity()
+      return
+    }
+    const target: IdentityState = {
+      ...base,
+      orcaBot: bot.folder,
+      targetName: bot.name,
+      avatarSource: bot.avatarSource,
+      avatarNote: bot.avatarNote,
+      avatarFile: bot.avatarFile,
+      manualStep: manualStep(bot.name, bot.avatarFile),
+      accountNameMatches: this.botUser
+        ? this.botUser.username === bot.name || this.botUser.global_name === bot.name
+        : null
+    }
+    const rest = this.rest
+    if (!rest || !this.botUser) {
+      this.identity.state = { ...target, status: 'error', error: 'Not connected to Fluxer yet; the sync runs once connected', retryAt: null }
+      await this.saveIdentity()
+      return
+    }
+    this.identity.state = { ...target, status: 'syncing', error: null }
+    this.publish()
+    // A manual sync reads each member first and writes the nickname only where Fluxer's differs;
+    // the avatar is only sent when its bytes changed (25 avatar changes per 30 minutes per server).
+    try {
+      const outcome = await syncGuilds(rest, bot, this.identity.applied, base.guilds, manual)
+      this.identity.applied = outcome.applied
+      if (outcome.retryAfterMs !== null) {
+        this.identityRetries += 1
+        if (this.identityRetries <= IDENTITY_MAX_RETRIES) {
+          const retryAt = runtime.clock.now() + outcome.retryAfterMs
+          this.identity.state = { ...target, status: 'error', guilds: outcome.guilds, error: `Fluxer rate limit; trying again (${this.identityRetries}/${IDENTITY_MAX_RETRIES})`, retryAt }
+          this.identityRetryTimer = runtime.timers.setTimeout(() => {
+            this.identityRetryTimer = null
+            void this.syncIdentity()
+          }, outcome.retryAfterMs)
+        } else {
+          this.identity.state = { ...target, status: 'error', guilds: outcome.guilds, error: 'Fluxer kept rate limiting; press Sync again later', retryAt: null }
+          this.identity.fingerprint = bot.fingerprint
+          this.identityRetries = 0
+        }
+      } else {
+        this.identityRetries = 0
+        this.identity.fingerprint = bot.fingerprint
+        this.identity.state = { ...target, status: 'ok', guilds: outcome.guilds, syncedAt: runtime.clock.now(), error: null, retryAt: null }
+        this.orca.log(`identity: synced "${bot.name}" on ${outcome.guilds.length} server(s)`)
+      }
+    } catch (error) {
+      this.identity.fingerprint = bot.fingerprint
+      this.identity.state = { ...target, status: 'error', error: `Fluxer: ${describe(error)}`, retryAt: null }
+    }
+    await this.saveIdentity()
+  }
+
+  /** Every minute: when the Orca bot's name or avatar changed since the last sync, sync again. */
+  private scheduleIdentityPoll(): void {
+    if (this.stopped) {
+      return
+    }
+    this.identityPollTimer = runtime.timers.setTimeout(() => {
+      this.identityPollTimer = null
+      void this.pollIdentity().finally(() => this.scheduleIdentityPoll())
+    }, IDENTITY_POLL_MS)
+  }
+
+  private async pollIdentity(): Promise<void> {
+    if (this.config.orcaBot === '' || !this.rest || this.identityRetryTimer !== null) {
+      return
+    }
+    try {
+      const bot = await readOrcaBot(runtime.orcaBotsDir, this.config.orcaBot, this.config.avatarPath)
+      if (bot.fingerprint !== this.identity.fingerprint) {
+        await this.syncIdentity()
+      }
+    } catch (error) {
+      const message = describe(error)
+      if (this.identity.state.error !== message) {
+        this.identity.state = { ...this.identity.state, status: 'error', error: message }
+        await this.saveIdentity()
+      }
+    }
+  }
+
+  private async saveIdentity(): Promise<void> {
+    try {
+      await this.orca.storage.set(KEY.identity, this.identity as unknown as Parameters<OrcaWorkerApi['storage']['set']>[1])
+    } catch (error) {
+      this.orca.log(`saving identity: ${describe(error)}`)
+    }
+    this.publish()
+  }
+
   // ---- MCP server ----
 
   private async ensureMcp(): Promise<void> {
@@ -686,7 +852,9 @@ class FluxerPlugin {
       'mcp.revokeAll': () => this.revokeAll(),
       'connection.restart': () => this.restartConnection(),
       'workspaces.list': () => this.listWorkspaces(),
-      'oauth.approve': (input) => this.approveSignIn(input.authorizationUrl)
+      'oauth.approve': (input) => this.approveSignIn(input.authorizationUrl),
+      'identity.sync': () => this.identitySyncNow(),
+      'identity.avatar': () => this.identityAvatar()
     }
   }
 
@@ -701,6 +869,25 @@ class FluxerPlugin {
     panels.handle('mcp.revokeAll', () => this.revokeAll())
     panels.handle('connection.restart', () => this.restartConnection())
     panels.handle('workspaces.list', () => this.listWorkspaces())
+    panels.handle('identity.sync', () => this.identitySyncNow())
+  }
+
+  private async identityAvatar(): Promise<IdentityAvatar> {
+    if (this.config.orcaBot === '') {
+      return null
+    }
+    const bot = await readOrcaBot(runtime.orcaBotsDir, this.config.orcaBot, this.config.avatarPath)
+    if (!bot.avatar) {
+      return null
+    }
+    const extension = bot.avatar.dataUri.startsWith('data:image/jpeg') ? 'jpg' : 'png'
+    const base = bot.name.replace(/[^A-Za-z0-9_-]/g, '_') || 'bot'
+    return { fileName: `${base}-fluxer-avatar.${extension}`, dataUri: bot.avatar.dataUri }
+  }
+
+  private async identitySyncNow(): Promise<FluxerState> {
+    await this.syncIdentity(true)
+    return this.snapshot()
   }
 
   private async saveConfig(input: Partial<FluxerConfig>): Promise<FluxerState> {
@@ -710,6 +897,9 @@ class FluxerPlugin {
     await this.orca.storage.set(KEY.config, next)
     if (next.serverUrl !== previous.serverUrl && this.token) {
       void this.connect()
+    } else if (next.orcaBot !== previous.orcaBot || next.avatarPath !== previous.avatarPath) {
+      this.identity.fingerprint = null
+      void this.syncIdentity()
     }
     this.publish()
     return this.snapshot()
@@ -898,7 +1088,8 @@ class FluxerPlugin {
       lastWake: this.lastWake,
       pendingReplies: this.pending.size,
       followedThreads: this.followed.size,
-      automationPrompt: `${REPLY_INSTRUCTIONS}\nThe webhook body is the Fluxer event as JSON.`
+      automationPrompt: `${REPLY_INSTRUCTIONS}\nThe webhook body is the Fluxer event as JSON.`,
+      identity: this.identity.state
     }
   }
 

@@ -20,7 +20,7 @@ import {
   Textarea,
   type PanelContext
 } from 'orca'
-import type { FluxerConfig, FluxerState, WorkspaceChoice } from './protocol'
+import type { FluxerConfig, FluxerState, IdentityGuild, WorkspaceChoice } from './protocol'
 
 const AGENTS = ['claude', 'codex', 'gemini', 'opencode', 'copilot', 'cursor', 'droid', 'kimi', 'qwen-code', 'grok', 'kiro', 'pi']
 
@@ -34,6 +34,8 @@ const secretDraft = atom('')
 const channelsDraft = atom<string | null>(null)
 const dmUsersDraft = atom<string | null>(null)
 const instructionsDraft = atom<string | null>(null)
+const orcaBotDraft = atom<string | null>(null)
+const avatarPathDraft = atom<string | null>(null)
 
 async function run(action: () => Promise<FluxerState>): Promise<boolean> {
   try {
@@ -343,6 +345,110 @@ function TriggerCard({ current }: { current: FluxerState }) {
   )
 }
 
+const NICK_TEXT: Record<IdentityGuild['nick'], string> = {
+  applied: 'name set',
+  'no-permission': 'name: no permission (CHANGE_NICKNAME)',
+  unverified: 'name: could not verify',
+  error: 'name: failed',
+  unchanged: 'name unchanged'
+}
+
+const AVATAR_TEXT: Record<IdentityGuild['avatar'], string> = {
+  applied: 'avatar set',
+  'feature-off': 'avatar: per-server profiles are off on this instance',
+  unverified: 'avatar: could not verify',
+  error: 'avatar: failed',
+  unchanged: 'avatar unchanged',
+  none: 'no avatar to sync'
+}
+
+function IdentityCard({ current }: { current: FluxerState }) {
+  const identity = current.identity
+  const config = current.config
+  const orcaBot = read(orcaBotDraft) ?? config.orcaBot
+  const avatarPath = read(avatarPathDraft) ?? config.avatarPath
+  return (
+    <Card title="Bot name and avatar" description="Give the Fluxer bot the name and avatar of an Orca bot on this computer.">
+      <Stack gap="sm">
+        <Input
+          label="Orca bot (name or id; empty: no sync)"
+          value={orcaBot}
+          placeholder="Hoshi"
+          onChange={(value) => set(orcaBotDraft, value)}
+          onSubmit={(value) => void save({ orcaBot: value.trim() }).then((ok) => ok && set(orcaBotDraft, null))}
+        />
+        <Input
+          label="Avatar file instead (PNG or JPEG path; needed for mascot avatars)"
+          value={avatarPath}
+          placeholder="/home/me/avatar.png"
+          onChange={(value) => set(avatarPathDraft, value)}
+          onSubmit={(value) => void save({ avatarPath: value.trim() }).then((ok) => ok && set(avatarPathDraft, null))}
+        />
+        {read(orcaBotDraft) !== null || read(avatarPathDraft) !== null ? (
+          <Button
+            variant="outline"
+            onPress={() =>
+              void save({ orcaBot: orcaBot.trim(), avatarPath: avatarPath.trim() }).then((ok) => {
+                if (ok) {
+                  set(orcaBotDraft, null)
+                  set(avatarPathDraft, null)
+                }
+              })
+            }
+          >
+            Save
+          </Button>
+        ) : null}
+        {identity.targetName ? (
+          <Text size="sm">
+            Target: {identity.targetName} · avatar from {identity.avatarSource}
+            {identity.accountNameMatches === false ? ' · the account name differs' : ''}
+          </Text>
+        ) : null}
+        {identity.avatarNote ? (
+          <Text size="xs" muted>
+            {identity.avatarNote}
+          </Text>
+        ) : null}
+        {identity.error ? (
+          <Callout tone="danger" title="Sync did not finish">
+            {identity.error}
+            {identity.retryAt ? ` Next try at ${new Date(identity.retryAt).toLocaleTimeString()}.` : ''}
+          </Callout>
+        ) : null}
+        {identity.guilds.map((guild) => (
+          <Text key={guild.guildId} size="xs" tone={guild.nick === 'applied' || guild.nick === 'unchanged' ? undefined : 'warning'}>
+            {guild.guildName}: {NICK_TEXT[guild.nick]}, {AVATAR_TEXT[guild.avatar]}
+            {guild.detail ? ` (${guild.detail})` : ''}
+          </Text>
+        ))}
+        {config.orcaBot ? (
+          <Text size="xs" muted>
+            {identity.manualStep}
+          </Text>
+        ) : null}
+        <Row gap="xs" justify="between">
+          <Text size="xs" muted>
+            {identity.status === 'syncing'
+              ? 'Syncing…'
+              : identity.syncedAt
+                ? `Synced ${new Date(identity.syncedAt).toLocaleTimeString()}`
+                : 'Not synced yet'}
+          </Text>
+          <Button
+            variant="outline"
+            icon="refresh"
+            disabled={!config.orcaBot || identity.status === 'syncing'}
+            onPress={() => void run(() => plugin.request('identity.sync'))}
+          >
+            Sync now
+          </Button>
+        </Row>
+      </Stack>
+    </Card>
+  )
+}
+
 function McpCard({ current }: { current: FluxerState }) {
   const mcp = current.mcp
   return (
@@ -411,6 +517,7 @@ export default function Panel() {
       ) : null}
       <ConnectionCard current={current} />
       <TriggerCard current={current} />
+      <IdentityCard current={current} />
       <McpCard current={current} />
     </Stack>
   )
