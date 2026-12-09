@@ -1169,14 +1169,48 @@ describe('/setup and owners', () => {
     }
     let config = (await w.request('state.get')).config
     assert.deepEqual([config.ownerUsers, config.dmAllowedUsers], [['7'], ['7', '8']])
-    // The same lists sent back unchanged (as a full settings save does) and other settings still save.
-    const same = await post(w, '/setup', { session: setup, action: 'config.save', input: { ownerUsers: ['7'], dmAllowedUsers: ['8', '7'], reactions: false } })
-    assert.equal(same.status, 200)
+    // Other settings still save when the two lists are left out.
+    const other = await post(w, '/setup', { session: setup, action: 'config.save', input: { reactions: false } })
+    assert.equal(other.status, 200)
     assert.equal((await w.request('state.get')).config.reactions, false)
     // The panel (Orca's own window) is not /setup: a person adds and removes there.
     await w.request('config.save', { ownerUsers: [], dmAllowedUsers: ['7', '9'] })
     config = (await w.request('state.get')).config
     assert.deepEqual([config.ownerUsers, config.dmAllowedUsers], [[], ['7', '9']])
+  })
+
+  test('R3-C: /setup config.save is refused whenever ownerUsers or dmAllowedUsers is present, even as numbers, duplicates or the current list', async () => {
+    const { worker: w, sockets, requests } = await start({
+      token: FAKE_TOKEN,
+      config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude', ownerUsers: ['7', '8'], dmAllowedUsers: ['7', '8'] }
+    })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    const setup = await setupSession(w)
+    for (const input of [
+      { ownerUsers: [7, 8], dmAllowedUsers: [7, 8] },
+      { ownerUsers: ['8', '8'] },
+      { dmAllowedUsers: ['8', '8'] },
+      { ownerUsers: ['7', '8'], dmAllowedUsers: ['7', '8'] },
+      { ownerUsers: ['7', '8'], reactions: false }
+    ]) {
+      const refused = await post(w, '/setup', { session: setup, action: 'config.save', input })
+      assert.equal(refused.status, 400, JSON.stringify(input))
+      assert.match(String(refused.json.error), /cannot change (ownerUsers|dmAllowedUsers)/)
+    }
+    const config = (await w.request('state.get')).config
+    assert.deepEqual([config.ownerUsers, config.dmAllowedUsers, config.reactions], [['7', '8'], ['7', '8'], true])
+    const claim = await post(w, '/setup', { session: setup, action: 'owner.claim' })
+    assert.equal(claim.status, 400)
+    assert.equal((await w.request('state.get')).owner.claimPending, false)
+    assert.equal(requests.filter((r) => r.url.includes('/users/@me/channels')).length, 0)
+  })
+
+  test('saved id lists drop duplicates', async () => {
+    const { worker: w } = await start({ config: { ownerUsers: ['7'] } })
+    await w.request('config.save', { ownerUsers: ['7', '7', '8'], dmAllowedUsers: ['9', '9'] })
+    const config = (await w.request('state.get')).config
+    assert.deepEqual([config.ownerUsers, config.dmAllowedUsers], [['7', '8'], ['9']])
   })
 
   test('R-C: with an owner in place, /setup owner.claim is refused, so a stranger cannot pair through it; the panel still can', async () => {

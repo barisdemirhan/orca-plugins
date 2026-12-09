@@ -195,7 +195,9 @@ export function sanitizeConfig(raw: unknown): FluxerConfig {
 const ID_PATTERN = /^[0-9]{1,20}$/
 
 function idList(raw: unknown): string[] {
-  return Array.isArray(raw) ? raw.filter((id): id is string => typeof id === 'string' && ID_PATTERN.test(id)).slice(0, 100) : []
+  return Array.isArray(raw)
+    ? [...new Set(raw.filter((id): id is string => typeof id === 'string' && ID_PATTERN.test(id)))].slice(0, 100)
+    : []
 }
 
 type StoredIdentity = { state: IdentityState; applied: AppliedMap; fingerprint: string | null }
@@ -1229,24 +1231,17 @@ class FluxerPlugin {
   }
 
   /**
-   * `config.save` over /setup: like the panel's, except that it cannot change ownerUsers or
-   * dmAllowedUsers at all. A shell on this host may be an agent a stranger talked into running
-   * commands, so owners join only through the owner code sent from Fluxer, and owners and DM users
-   * are removed in the Fluxer panel or with `plugin.reset`.
+   * `config.save` over /setup: like the panel's, except that it refuses any input that carries
+   * ownerUsers or dmAllowedUsers, whatever their value. A shell on this host may be an agent a
+   * stranger talked into running commands, so owners join only through the owner code sent from
+   * Fluxer, and owners and DM users are removed in the Fluxer panel or with `plugin.reset`.
    */
   private async saveSetupConfig(input: Partial<FluxerConfig>): Promise<FluxerState> {
     for (const key of ['ownerUsers', 'dmAllowedUsers'] as const) {
-      const ids = input[key]
-      if (ids === undefined) {
-        continue
-      }
-      const current = this.config[key]
-      const same =
-        Array.isArray(ids) && ids.length === current.length && ids.every((id) => current.includes(String(id)))
-      if (!same) {
+      if (input && typeof input === 'object' && Object.hasOwn(input, key)) {
         throw hostCode(
           'invalid_params',
-          `/setup cannot change ${key}. Owners pair by sending the owner code to the bot; owners and DM users are added or removed in the Fluxer panel in Orca.`
+          `/setup cannot change ${key}; leave it out of config.save. Owners pair by sending the owner code to the bot; owners and DM users are added or removed in the Fluxer panel in Orca.`
         )
       }
     }
