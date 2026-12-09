@@ -58,6 +58,38 @@ describe('hidden secret prompt', () => {
     assert.equal(terminal.screen(), 'Bot token: \n')
   })
 
+  test('a lone Esc key loses nothing: the pasted secret keeps its first char, and Enter and Backspace after Esc work', async () => {
+    const readHidden = await loadReadHidden()
+    // Esc, then the paste in a later read.
+    let terminal = fakeTerminal()
+    let answer = readHidden(terminal.input, terminal.output, 'Bot token')
+    terminal.input.write('\u001b')
+    terminal.input.write(SECRET)
+    terminal.input.write('\r')
+    assert.equal(await answer, SECRET)
+    // Backspace and Enter right after Esc, in the same read and in the next one.
+    terminal = fakeTerminal()
+    answer = readHidden(terminal.input, terminal.output, 'Bot token')
+    terminal.input.write(`${SECRET}x\u001b\u007f`)
+    terminal.input.write('\u001b')
+    terminal.input.write('\r')
+    assert.equal(await answer, SECRET)
+    // Enter after half a CSI sequence submits too.
+    terminal = fakeTerminal()
+    answer = readHidden(terminal.input, terminal.output, 'Bot token')
+    terminal.input.write(`${SECRET}\u001b[`)
+    terminal.input.write('\r')
+    assert.equal(await answer, SECRET)
+    // Alt+b (ESC b in one read) and a bracketed paste still add nothing but the pasted text.
+    terminal = fakeTerminal()
+    answer = readHidden(terminal.input, terminal.output, 'Bot token')
+    terminal.input.write('\u001bb')
+    terminal.input.write(`\u001b[200~${SECRET}\u001b[201~\r`)
+    assert.equal(await answer, SECRET)
+    await new Promise((settle) => setImmediate(settle))
+    assert.equal(terminal.screen(), 'Bot token: \n')
+  })
+
   test('Ctrl-C stops the prompt without printing what was typed', async () => {
     const readHidden = await loadReadHidden()
     const terminal = fakeTerminal()

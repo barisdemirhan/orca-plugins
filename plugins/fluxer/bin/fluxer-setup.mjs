@@ -123,7 +123,10 @@ function makeOrca(environment) {
 export function readHidden(input, output, label) {
   return new Promise((resolve, reject) => {
     let typed = ''
-    /** false, or where in an escape sequence the input is: 'start' after ESC, 'ss3', 'csi'. */
+    /**
+     * false, or where in an escape sequence the input is: 'start' right after ESC in the same read,
+     * 'lone' when a read ended on ESC (the Esc key pressed on its own), 'ss3' or 'csi'.
+     */
     let escape = false
     output.write(`${label}: `)
     const finish = (error) => {
@@ -135,14 +138,24 @@ export function readHidden(input, output, label) {
       else resolve(typed.trim())
     }
     const onData = (chunk) => {
+      // A key sends its whole sequence in one read; ESC alone at the end of a read is the Esc key.
+      if (escape === 'start') escape = 'lone'
       for (const char of String(chunk)) {
         if (escape !== false) {
           // Skip an escape sequence (arrow and function keys and the like): ESC O <one char> (SS3),
-          // ESC [ … up to a final byte in 0x40–0x7e (CSI), or ESC and one other char.
-          if (escape === 'start') escape = char === '[' ? 'csi' : char === 'O' ? 'ss3' : false
-          else if (escape === 'ss3') escape = false
-          else if (char >= '\u0040' && char <= '\u007e') escape = false
-          continue
+          // ESC [ … up to a final byte in 0x40–0x7e (CSI), or ESC and one other char in the same
+          // read (Alt+key). A control char (Enter, Backspace, another ESC) ends the sequence and
+          // counts as itself, and so does any char other than [ or O after a lone Esc key.
+          const control = char < ' ' || char === '\u007f'
+          if (control) escape = false
+          else if (escape === 'start' || escape === 'lone') {
+            const lone = escape === 'lone'
+            escape = char === '[' ? 'csi' : char === 'O' ? 'ss3' : false
+            if (escape !== false || !lone) continue
+          } else {
+            if (escape === 'ss3' || (char >= '\u0040' && char <= '\u007e')) escape = false
+            continue
+          }
         }
         if (char === '\r' || char === '\n') return finish()
         if (char === '\u0003') return finish(new SetupError('Stopped'))
