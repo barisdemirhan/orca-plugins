@@ -18,6 +18,9 @@ const TOOL_NAME = 'fluxer'
 const POLL_MS = Number(process.env.FLUXER_SETUP_POLL_MS) || 2000
 // The plugin writes each setup code here (mode 0600), on the host it runs on.
 const SETUP_CODE_FILE = '.orca/fluxer/setup-code'
+/** How many owner codes one waiting run makes when a code is cancelled for showing up in a channel. */
+const MAX_OWNER_CODES = 3
+const EXPOSED_CODE = 'the code was cancelled because it appeared in a channel'
 const ANOTHER_OWNER = 'To add another owner: open the Fluxer panel in Orca → Owner → "Pair another owner".'
 const MANUAL_PROFILE = "Fluxer → User Settings → Developer → Applications → your bot's application → Bot profile"
 
@@ -576,26 +579,37 @@ async function stepOwner(ctx, options) {
     out(`  ${ANOTHER_OWNER}`)
     return owner
   }
-  const claim = await ctx.setup.call('owner.claim')
-  out(`  Owner code: ${claim.code} (valid 10 minutes, works once)`)
-  out('  DM this code to the bot in Fluxer. A mention with the code in a channel works too, but everyone there sees it.')
-  if (!options.wait) {
-    out('  Rerun fluxer-setup after the DM to see the result.')
-    return owner
-  }
-  out('  Waiting for the DM… (Ctrl-C stops waiting; rerun to finish later)')
-  const before = owner.users.length
-  for (;;) {
-    await sleep(POLL_MS)
-    owner = await ctx.setup.call('owner.status')
-    if (owner.users.length > before) {
-      done(`paired with ${owner.users.map((user) => user.name ?? user.id).join(', ')}`)
+  // A code that showed up in a channel is cancelled by the plugin; a rerun says so and goes on
+  // with a new code.
+  if (owner.claimEnded === 'exposed') warn(EXPOSED_CODE)
+  for (let round = 0; ; round += 1) {
+    const claim = await ctx.setup.call('owner.claim')
+    out(`  Owner code: ${claim.code} (valid 10 minutes, works once)`)
+    out('  DM this code to the bot in Fluxer. Do not post it in a channel: a channel message with the code cancels it.')
+    if (!options.wait) {
+      out('  Rerun fluxer-setup after the DM to see the result.')
       return owner
     }
-    if (!owner.claimPending) {
-      warn('the code expired or was used up by wrong tries; rerun for a new one')
+    out('  Waiting for the DM… (Ctrl-C stops waiting; rerun to finish later)')
+    const before = owner.users.length
+    for (;;) {
+      await sleep(POLL_MS)
+      owner = await ctx.setup.call('owner.status')
+      if (owner.users.length > before) {
+        done(`paired with ${owner.users.map((user) => user.name ?? user.id).join(', ')}`)
+        return owner
+      }
+      if (!owner.claimPending) break
+    }
+    if (owner.claimEnded !== 'exposed' || round + 1 >= MAX_OWNER_CODES) {
+      warn(
+        owner.claimEnded === 'exposed'
+          ? `${EXPOSED_CODE}; rerun for a new one`
+          : 'the code expired or was used up by wrong tries; rerun for a new one'
+      )
       return owner
     }
+    warn(`${EXPOSED_CODE}; here is a new one, send it by DM only`)
   }
 }
 
@@ -707,6 +721,7 @@ async function main() {
       const owner = await ctx.setup.call('owner.status')
       out(owner.users.length ? `Owners: ${owner.users.map((user) => `${user.name ?? '?'} (${user.id})`).join(', ')}` : 'No owner yet: the admin tools are off.')
       if (owner.claimPending) out('A pairing code is waiting for a DM.')
+      else if (owner.claimEnded === 'exposed') out(`The last code was cancelled because it appeared in a channel. Run fluxer-setup owner --bot <Orca bot> for a new one.`)
     } else if (command === 'owner') await stepOwner(ctx, options)
   } finally {
     ctx.close()

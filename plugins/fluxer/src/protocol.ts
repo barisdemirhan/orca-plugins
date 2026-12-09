@@ -75,11 +75,18 @@ export type FluxerState = {
   invite: InviteState
 }
 
+export type OwnerClaimEnd = 'exposed' | 'wrong-tries'
+
 export type OwnerState = {
   users: { id: string; name: string | null }[]
   /** A pairing code is waiting for the installer's DM. */
   claimPending: boolean
   claimExpiresAt: number | null
+  /**
+   * Why the last code ended without a pairing, while no code waits: 'exposed' when it appeared in
+   * a channel message, 'wrong-tries' after too many wrong codes. Null otherwise.
+   */
+  claimEnded: OwnerClaimEnd | null
   /** The admin tools work only with at least one owner. */
   adminTools: boolean
 }

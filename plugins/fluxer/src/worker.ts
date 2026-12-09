@@ -32,6 +32,7 @@ import type {
   InviteState,
   LastWake,
   OwnerClaim,
+  OwnerClaimEnd,
   OwnerState,
   ResetReport,
   SetupAction,
@@ -271,6 +272,8 @@ class FluxerPlugin {
   private oauthState: OAuthState | null = null
   private pairing: { code: string; expiresAt: number } | null = null
   private ownerClaim: { code: string; expiresAt: number; failures: number } | null = null
+  /** Why the last owner code ended without a pairing, until a new code is made or someone pairs. */
+  private ownerClaimEnded: OwnerClaimEnd | null = null
   private ownerNames: Record<string, string> = {}
   private readonly grants = new Map<string, Grant>()
   private endpoints: InstanceEndpoints | null = null
@@ -596,10 +599,12 @@ class FluxerPlugin {
    * While an owner code waits, a DM, or a channel message that would wake the agent (a mention, a
    * reply to the bot, a post in a followed thread), that is the code alone, bare or in backticks,
    * pairs its sender as owner. A message that is code-shaped alone but wrong counts as a wrong try.
-   * A message that holds the real code in any other form ("ABCD-EFGH please", "ABCD EFGH",
-   * "A.B.C.D-E_F_G_H") is held back with a warning reaction but is not a wrong try. None of these,
-   * and no DM meanwhile, reach the agent; other channel messages, code-like or not ("TASK-2345",
-   * "DATABASE"), go on as usual. True when the message was used here.
+   * A DM that holds the real code in any other form ("ABCD-EFGH please", "ABCD EFGH") is held back
+   * with a warning reaction but is not a wrong try. A channel message the bot sees that holds the
+   * real code and does not pair (extra text, no mention, a channel outside allowedChannels) voids
+   * the code at once: everyone in that channel has seen it. None of these, and no DM meanwhile,
+   * reach the agent; other channel messages, code-like or not ("TASK-2345", "DATABASE"), go on as
+   * usual. True when the message was used here.
    */
   private async ownerPairing(message: MessageCreateEvent, bot: FluxerUser): Promise<boolean> {
     const claim = this.ownerClaim
@@ -616,16 +621,30 @@ class FluxerPlugin {
       return false
     }
     const isDm = !message.guild_id
-    // A channel message the agent would not see (outside allowedChannels, no mention, reply or
-    // followed thread) is left to the filter, which drops it; the bot does not pair there.
-    if (!isDm && !classifyMessage(message, this.filterConfig(bot))) {
-      return false
-    }
     const text = stripMention(message.content ?? '', bot.id)
     const bare = unquoteCode(text).toUpperCase()
     const exact = OWNER_CODE_PATTERN.test(bare)
+    const holdsCode = containsCode(text, claim.code)
+    if (!isDm) {
+      // A channel message the agent would not see (outside allowedChannels, no mention, reply or
+      // followed thread) is left to the filter, which drops it; the bot does not pair there.
+      const wakes = classifyMessage(message, this.filterConfig(bot)) !== null
+      if (holdsCode && !(wakes && exact)) {
+        this.ownerClaim = null
+        this.ownerClaimEnded = 'exposed'
+        this.orca.log('owner pairing: the code appeared in a channel message; the code is void')
+        this.publish()
+        if (this.recent.add(message.id)) {
+          await this.react(message.channel_id, message.id, FAILED)
+        }
+        return true
+      }
+      if (!wakes) {
+        return false
+      }
+    }
     if (!exact) {
-      if (!containsCode(text, claim.code)) {
+      if (!holdsCode) {
         return isDm
       }
       if (this.recent.add(message.id)) {
@@ -640,6 +659,7 @@ class FluxerPlugin {
       claim.failures += 1
       if (claim.failures >= MAX_OWNER_CLAIM_FAILURES) {
         this.ownerClaim = null
+        this.ownerClaimEnded = 'wrong-tries'
         this.orca.log('owner pairing: too many wrong codes; the code is void')
         this.publish()
       }
@@ -647,6 +667,7 @@ class FluxerPlugin {
       return true
     }
     this.ownerClaim = null
+    this.ownerClaimEnded = null
     const previousOwners = this.config.ownerUsers
     const add = (list: string[]): string[] => [...new Set([...list, author.id])]
     this.config = this.validateConfig({
@@ -708,6 +729,7 @@ class FluxerPlugin {
     const code = randomCode()
     const expiresAt = runtime.clock.now() + OWNER_CLAIM_TTL_MS
     this.ownerClaim = { code, expiresAt, failures: 0 }
+    this.ownerClaimEnded = null
     this.publish()
     return { code: `${code.slice(0, 4)}-${code.slice(4)}`, expiresAt }
   }
@@ -1158,6 +1180,7 @@ class FluxerPlugin {
     if (this.config.ownerUsers.length > 0) removed.push(`owners (${this.config.ownerUsers.length})`)
     if (this.ownerClaim) removed.push('owner pairing code')
     this.ownerClaim = null
+    this.ownerClaimEnded = null
     this.grants.clear()
     this.ownerNames = {}
     removed.push('settings (server, webhook URL, Orca bot, DM and channel lists)')
@@ -1185,6 +1208,7 @@ class FluxerPlugin {
       users: this.config.ownerUsers.map((id) => ({ id, name: this.ownerNames[id] ?? null })),
       claimPending: claim !== null,
       claimExpiresAt: claim?.expiresAt ?? null,
+      claimEnded: claim ? null : this.ownerClaimEnded,
       adminTools: this.config.ownerUsers.length > 0
     }
   }

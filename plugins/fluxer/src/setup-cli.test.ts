@@ -206,7 +206,7 @@ async function world() {
   const outputs: string[] = []
 
   /** Runs the setup command; `onOwnerCode` plays the person who DMs the code. */
-  function setup(args: string[], env: Record<string, string> = {}, onOwnerCode?: (code: string) => void): Promise<Run> {
+  function setup(args: string[], env: Record<string, string> = {}, onOwnerCode?: (code: string, index: number) => void): Promise<Run> {
     return new Promise((resolveRun) => {
       const child = spawn(process.execPath, [SCRIPT, ...args, '--setup-url', base], {
         env: {
@@ -222,13 +222,14 @@ async function world() {
       })
       let stdout = ''
       let stderr = ''
-      let paired = false
+      const seen = new Set<string>()
       child.stdout.on('data', (chunk) => {
         stdout += chunk
-        const code = /Owner code: (\S+)/.exec(stdout)?.[1]
-        if (code && onOwnerCode && !paired) {
-          paired = true
-          onOwnerCode(code)
+        for (const [, code] of stdout.matchAll(/Owner code: (\S+)/g)) {
+          if (code && onOwnerCode && !seen.has(code)) {
+            seen.add(code)
+            onOwnerCode(code, seen.size - 1)
+          }
         }
       })
       child.stderr.on('data', (chunk) => (stderr += chunk))
@@ -294,7 +295,16 @@ async function world() {
       .filter(Boolean)
       .map((line) => JSON.parse(line) as string[])
 
-  return { w, home, setup, orcaState, setOrca, dmFromOwner, assertNoLeaks, webhookBodies, sshCalls, sockets }
+  /** A channel message from someone, not addressed to the bot. */
+  const inChannel = (code: string) =>
+    sockets.at(-1)!.server({
+      op: 0,
+      t: 'MESSAGE_CREATE',
+      s: 2,
+      d: { id: `8${Date.now() % 100000}`, channel_id: '200', guild_id: '900', channel_type: 0, author: { id: '7', username: 'baris' }, content: `here: ${code}` }
+    })
+
+  return { w, home, setup, orcaState, setOrca, dmFromOwner, inChannel, assertNoLeaks, webhookBodies, sshCalls, sockets }
 }
 
 const SECRETS = { FLUXER_BOT_TOKEN: TOKEN, FLUXER_WEBHOOK_URL: WEBHOOK, FLUXER_WEBHOOK_SECRET: SECRET }
@@ -431,6 +441,42 @@ describe('fluxer-setup end to end', () => {
     assert.equal(again.code, 0, again.stderr)
     assert.match(again.stdout, /✓ Owner\s+ayse/)
     assert.deepEqual((await e2e.w.request('state.get')).config.ownerUsers, ['8'])
+    await e2e.assertNoLeaks()
+  })
+
+  test('a code posted in a channel is cancelled: a waiting run says so and makes a new one; a rerun goes on with a new code', async () => {
+    const e2e = await world()
+    const codes: string[] = []
+    const first = await e2e.setup(['--bot', 'Hoshi', '--server', SERVER], SECRETS, (code, index) => {
+      codes.push(code)
+      if (index === 0) e2e.inChannel(code)
+      else e2e.dmFromOwner(code)
+    })
+    assert.equal(first.code, 0, first.stderr)
+    assert.equal(codes.length, 2)
+    assert.notEqual(codes[0], codes[1])
+    assert.match(first.stdout, /! the code was cancelled because it appeared in a channel; here is a new one, send it by DM only/)
+    assert.match(first.stdout, /✓ paired with baris/)
+    assert.deepEqual((await e2e.w.request('state.get')).config.ownerUsers, ['7'])
+    await e2e.assertNoLeaks()
+  })
+
+  test('without waiting: after a code is cancelled in a channel, a rerun says why and goes on with a new code', async () => {
+    const e2e = await world()
+    const first = await e2e.setup(['--bot', 'Hoshi', '--server', SERVER, '--no-wait'], SECRETS)
+    assert.equal(first.code, 0, first.stderr)
+    const code = /Owner code: (\S+)/.exec(first.stdout)![1]!
+    e2e.inChannel(code)
+    for (let i = 0; (await e2e.w.request('state.get')).owner.claimEnded !== 'exposed'; i += 1) {
+      assert.ok(i < 200, 'the code was not cancelled')
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    const status = await e2e.setup(['owner', 'status', '--bot', 'Hoshi'])
+    assert.match(status.stdout, /The last code was cancelled because it appeared in a channel/)
+    const again = await e2e.setup(['owner', '--bot', 'Hoshi'], {}, (next) => e2e.dmFromOwner(next))
+    assert.equal(again.code, 0, again.stderr)
+    assert.match(again.stdout, /! the code was cancelled because it appeared in a channel\n/)
+    assert.match(again.stdout, /✓ paired with baris/)
     await e2e.assertNoLeaks()
   })
 

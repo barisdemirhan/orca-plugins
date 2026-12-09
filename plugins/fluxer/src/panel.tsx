@@ -489,9 +489,14 @@ function OwnerCard({ current }: { current: FluxerState }) {
           <Row justify="between">
             <Code>{claim.code}</Code>
             <Text size="xs" muted>
-              DM only this code to the bot within 10 minutes. In a channel others would see it.
+              DM only this code to the bot within 10 minutes. A channel message with it cancels the code.
             </Text>
           </Row>
+        ) : null}
+        {owner.claimEnded === 'exposed' ? (
+          <Callout tone="warning" title="Owner code cancelled">
+            The code appeared in a channel message, so anyone there could have used it. Make a new code and DM it to the bot.
+          </Callout>
         ) : null}
         <Row gap="xs">
           <Button variant="outline" disabled={current.connection.state !== 'ready'} onPress={() => void claimOwner()}>

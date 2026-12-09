@@ -916,47 +916,78 @@ describe('owner pairing', () => {
     assert.equal(state.owner.claimPending, false)
     assert.equal(prompts(w)[0]!.includes(`"admin_grant":`), false)
   })
-  test('code + extra text and code + period are held back with a reaction, not counted as wrong tries; neither reaches the agent', async () => {
+  test('in a DM, code + extra text and code + period are held back with a reaction, not counted as wrong tries; the code still pairs', async () => {
     const { worker: w, sockets, requests, code } = await waiting()
     const send = (s: number, message: unknown) => sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s, d: message })
-    send(2, { ...mention, id: '611', content: `<@100> ${code} lütfen` })
-    send(3, { ...mention, id: '612', content: `<@100> ${code}.` })
-    send(4, dm('613', '7', `${code} please`))
-    send(5, dm('614', '7', `${code.toLowerCase()}.`))
-    // A plain mention meanwhile still reaches the agent: only code-like text is held back.
-    send(6, { ...mention, id: '615', content: '<@100> what is the strength of this plan?' })
+    send(2, dm('613', '7', `${code} please`))
+    send(3, dm('614', '7', `${code.toLowerCase()}.`))
+    for (let i = 0; i < 4; i += 1) send(4 + i, dm(`62${i}`, '7', `my code is ${code}!`))
+    // A plain mention meanwhile still reaches the agent: only the code is held back.
+    send(9, { ...mention, id: '615', content: '<@100> what is the strength of this plan?' })
     await until(
-      () => ['611', '612', '613', '614'].every((id) => reactions(requests).some((line) => line.includes(`/${id}/reactions/⚠️`))),
-      'the wrong-try reactions'
+      () => ['613', '614', '623'].every((id) => reactions(requests).some((line) => line.includes(`/${id}/reactions/⚠️`))),
+      'the reactions'
     )
     await until(() => prompts(w).length === 1, 'the plain mention')
     assert.match(prompts(w)[0]!, /"message_id": "615"/)
-    const state = await w.request('state.get')
+    let state = await w.request('state.get')
     assert.deepEqual(state.config.ownerUsers, [], 'a code with extra text paired someone')
-    assert.equal(state.owner.claimPending, true)
+    assert.equal(state.owner.claimPending, true, 'six DMs with the code voided it')
+    assert.equal(state.owner.claimEnded, null)
     const seen = [...prompts(w), JSON.stringify(w.host.data().storage), ...w.logs].join('\n')
     for (const form of [code, code.replace('-', ''), code.toLowerCase()]) {
       assert.equal(seen.includes(form), false, 'the code reached the agent, storage or the log')
     }
-    // A fifth such message is held back too, and the code still waits: only a wrong code sent
-    // alone is a wrong try.
-    send(7, { ...mention, id: '616', content: `<@100> ${code}!` })
-    await until(() => reactions(requests).some((line) => line.includes('/616/reactions/⚠️')), 'the fifth reaction')
-    assert.equal((await w.request('state.get')).owner.claimPending, true)
-    assert.equal(w.logs.some((line) => line.includes('too many wrong codes')), false)
-    assert.equal(prompts(w).length, 1)
+    // The same person then DMs the code alone and pairs.
+    send(10, dm('616', '7', code))
+    await until(() => reactions(requests).some((line) => line.includes('/616/reactions/✅')), 'the pairing')
+    state = await w.request('state.get')
+    assert.deepEqual(state.config.ownerUsers, ['7'])
   })
 
-  test('a code mentioned in a channel outside allowedChannels pairs nobody and reaches nobody', async () => {
+  test('the code with extra text in a channel voids it at once; the same code sent alone then pairs nobody', async () => {
+    const { worker: w, sockets, requests, code } = await waiting()
+    const send = (s: number, message: unknown) => sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s, d: message })
+    send(2, { ...mention, id: '611', content: `<@100> ${code} lütfen` })
+    await until(() => reactions(requests).some((line) => line.includes('/611/reactions/⚠️')), 'the reaction')
+    let state = await w.request('state.get')
+    assert.equal(state.owner.claimPending, false)
+    assert.equal(state.owner.claimEnded, 'exposed')
+    assert.ok(w.logs.includes('owner pairing: the code appeared in a channel message; the code is void'))
+    // Someone who saw it sends it alone: a dead code, so an ordinary mention.
+    send(3, { ...mention, id: '612', author: { id: '2', username: 'mehmet' }, content: `<@100> ${code}` })
+    await until(() => prompts(w).length === 1, 'the second mention')
+    assert.match(prompts(w)[0]!, /"message_id": "612"/)
+    state = await w.request('state.get')
+    assert.deepEqual(state.config.ownerUsers, [])
+    assert.equal(prompts(w)[0]!.includes(`"admin_grant":`), false)
+    assert.equal(reactions(requests).some((line) => line.includes('/612/reactions/✅')), false)
+    // A new code clears the reason.
+    await w.request('owner.claim')
+    assert.equal((await w.request('state.get')).owner.claimEnded, null)
+  })
+
+  test('the code in an ordinary channel message that does not address the bot voids it too', async () => {
+    const { worker: w, sockets, requests, code } = await waiting()
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: { ...mention, id: '631', mentions: [], author: { id: '2', username: 'mehmet' }, content: `ayse said ${code.toLowerCase()} earlier` } })
+    await until(() => reactions(requests).some((line) => line.includes('/631/reactions/⚠️')), 'the reaction')
+    const state = await w.request('state.get')
+    assert.equal(state.owner.claimPending, false)
+    assert.equal(state.owner.claimEnded, 'exposed')
+    assert.equal(prompts(w).length, 0)
+  })
+
+  test('a code mentioned in a channel outside allowedChannels pairs nobody and reaches nobody; it voids the code', async () => {
     const { worker: w, sockets, requests, code } = await waiting()
     await w.request('config.save', { allowedChannels: ['300'] })
     sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: { ...mention, id: '621', content: `<@100> ${code}` } })
-    // An allowed channel still pairs, which also shows the first message was processed by then.
-    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 3, d: { ...mention, id: '622', channel_id: '300', author: { id: '8', username: 'user8' }, content: `<@100> ${code}` } })
+    await until(() => reactions(requests).some((line) => line.includes('/621/reactions/⚠️')), 'the void')
+    assert.equal((await w.request('state.get')).owner.claimEnded, 'exposed')
+    // A new code mentioned alone in an allowed channel still pairs.
+    const { code: next } = await w.request('owner.claim')
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 3, d: { ...mention, id: '622', channel_id: '300', author: { id: '8', username: 'user8' }, content: `<@100> ${next}` } })
     await until(() => reactions(requests).some((line) => line.includes('/622/reactions/✅')), 'the pairing in the allowed channel')
-    const state = await w.request('state.get')
-    assert.deepEqual(state.config.ownerUsers, ['8'])
-    assert.equal(reactions(requests).some((line) => line.includes('/621/')), false)
+    assert.deepEqual((await w.request('state.get')).config.ownerUsers, ['8'])
     assert.equal(prompts(w).length, 0)
   })
 
@@ -1357,22 +1388,26 @@ describe('owner code never reaches the agent', () => {
     return { ...started, code }
   }
 
-  test('R-E1: the code with separators in a mention is held back as a wrong try', async () => {
-    const { worker: w, sockets, requests, code } = await waitingClaim()
-    const [a, b] = [code.slice(0, 4), code.slice(5)]
-    // Five tries, the most a code survives; each hides the code behind other separators.
-    const forms = [`${a} ${b}`, `${a}_${b}`, `${a}.${b}`, `${a}\u200b${b}`, `see \`${a.split('').join(' ')}\` ${b} ok`]
-    forms.forEach((form, index) =>
-      sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2 + index, d: { ...mention, id: `97${index}`, content: `<@100> ${form}` } })
-    )
+  test('R-E1: the code with separators in a mention is held back and voids the code', async () => {
+    const { worker: w, sockets, requests } = await waitingClaim()
+    const halves: string[] = []
+    // Each form hides the code behind other separators; each voids its own code.
+    const forms = [(a: string, b: string) => `${a} ${b}`, (a: string, b: string) => `${a}_${b}`, (a: string, b: string) => `${a}.${b}`, (a: string, b: string) => `${a}\u200b${b}`, (a: string, b: string) => `see \`${a.split('').join(' ')}\` ${b} ok`]
+    for (const [index, form] of forms.entries()) {
+      const { code } = await w.request('owner.claim')
+      const [a, b] = [code.slice(0, 4), code.slice(5)]
+      halves.push(a, b)
+      sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2 + index, d: { ...mention, id: `97${index}`, content: `<@100> ${form(a, b)}` } })
+      await until(() => reactions(requests).some((line) => line.includes(`/97${index}/reactions/⚠️`)), `form ${index}`)
+      assert.equal((await w.request('state.get')).owner.claimEnded, 'exposed')
+    }
     sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 20, d: { ...mention, id: '979', content: '<@100> plain question' } })
     await until(() => prompts(w).length === 1, 'the plain mention')
     assert.match(prompts(w)[0]!, /"message_id": "979"/)
     const seen = prompts(w).join('\n')
-    for (const half of [a, b]) {
+    for (const half of halves) {
       assert.equal(seen.includes(half), false, 'half of the code reached the agent')
     }
-    assert.ok(reactions(requests).some((line) => line.includes('/970/reactions/⚠️')))
   })
 
   test('R-E2: a reply to the bot or a post in a followed thread with the code pairs; it never reaches the agent', async () => {
@@ -1394,11 +1429,13 @@ describe('owner code never reaches the agent', () => {
     sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 3, d: { ...mention, id: '982', channel_id: '210', channel_type: 11, content: '<@100> start' } })
     await until(() => prompts(w).length === 1, 'the thread mention')
     sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 4, d: { ...mention, id: '983', channel_id: '210', channel_type: 11, mentions: [], author: { id: '2', username: 'mehmet' }, content: `${next} please` } })
-    await until(() => reactions(requests).some((line) => line.includes('/983/reactions/⚠️')), 'the wrong try in the thread')
-    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 5, d: { ...mention, id: '984', channel_id: '210', channel_type: 11, mentions: [], author: { id: '2', username: 'mehmet' }, content: next } })
+    await until(() => reactions(requests).some((line) => line.includes('/983/reactions/⚠️')), 'the void in the thread')
+    assert.equal((await w.request('state.get')).owner.claimEnded, 'exposed')
+    const { code: third } = await w.request('owner.claim')
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 5, d: { ...mention, id: '984', channel_id: '210', channel_type: 11, mentions: [], author: { id: '2', username: 'mehmet' }, content: third } })
     await until(() => reactions(requests).some((line) => line.includes('/984/reactions/✅')), 'the pairing in the thread')
     assert.equal(prompts(w).length, 1)
-    for (const form of [code, next]) {
+    for (const form of [code, next, third]) {
       assert.equal(prompts(w).join('\n').includes(form.slice(0, 4)), false, 'the code reached the agent')
     }
   })
