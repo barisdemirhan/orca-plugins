@@ -43,7 +43,8 @@ let routes: ((url: URL, method: string, body: string | undefined) => Response | 
 /** What the worker reads as ~/.orca/bots. */
 let botsDir = '/nonexistent/orca-bots'
 /** Every timer the worker set, so a test can fire one by hand. */
-let scheduled: { fn: () => void; ms: number }[] = []
+let scheduled: { fn: () => void; ms: number; id: number }[] = []
+let timerSeq = 0
 /** Where the worker writes its setup code: a fresh temp folder per test, never the real ~/.orca. */
 let setupDir = ''
 /** Moves the worker's clock forward, for expiry tests. */
@@ -89,10 +90,14 @@ function fakeNetwork() {
   let slept = 0
   const timers: Timers = {
     setTimeout: (fn, ms) => {
-      scheduled.push({ fn, ms })
-      return scheduled.length
+      timerSeq += 1
+      scheduled.push({ fn, ms, id: timerSeq })
+      return timerSeq
     },
-    clearTimeout: () => {},
+    // Cancels like the real clock does, so a cleared retry never shows up as a second one.
+    clearTimeout: (id) => {
+      scheduled = scheduled.filter((timer) => timer.id !== id)
+    },
     now: () => NOW
   }
   configureRuntime({
@@ -116,6 +121,21 @@ function fakeNetwork() {
 async function until(check: () => boolean, what: string): Promise<void> {
   for (let tries = 0; tries < 500; tries += 1) {
     if (check()) {
+      return
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2))
+  }
+  assert.fail(`timed out waiting for ${what}`)
+}
+
+/** Polls the worker's state until `check` holds; no fixed sleeps. */
+async function untilState(
+  w: TestWorker,
+  check: (state: { identity: { status: string; error: string | null } }) => boolean,
+  what: string
+): Promise<void> {
+  for (let tries = 0; tries < 1000; tries += 1) {
+    if (check(await w.request('state.get'))) {
       return
     }
     await new Promise((resolve) => setTimeout(resolve, 2))
@@ -267,11 +287,18 @@ describe('identity sync', () => {
     assert.equal(first.identity.status, 'error')
     assert.match(first.identity.error!, /rate limit/)
     assert.notEqual(first.identity.retryAt, null)
-    for (let round = 0; round < 5; round += 1) {
+    assert.match(first.identity.error!, /\(1\/3\)/)
+    // Each round fires the one retry timer and waits for the state that retry leads to, so the
+    // test does not depend on how long a retry takes.
+    const fireRetry = () => {
       const retry = scheduled.filter((timer) => timer.ms === 5000)
+      assert.equal(retry.length, 1, 'exactly one retry is scheduled')
       scheduled = scheduled.filter((timer) => timer.ms !== 5000)
-      retry.forEach((timer) => timer.fn())
-      await new Promise((resolve) => setTimeout(resolve, 20))
+      retry[0]!.fn()
+    }
+    for (const expected of [/\(2\/3\)/, /\(3\/3\)/, /kept rate limiting/]) {
+      fireRetry()
+      await untilState(w, (state) => state.identity.status === 'error' && expected.test(state.identity.error ?? ''), `identity error ${expected}`)
     }
     const last = await w.request('state.get')
     assert.match(last.identity.error!, /kept rate limiting/)
@@ -1213,5 +1240,19 @@ describe('setup code file', () => {
     assert.equal((await post(again.worker, '/setup/code', {})).status, 200)
     assert.equal((await post(again.worker, '/setup', { session, action: 'plugin.reset' })).status, 200)
     await assert.rejects(stat(file))
+  })
+})
+
+describe('MCP sessions', () => {
+  test('a session id the server never gave is refused with 404; a given one works', async () => {
+    const { worker: w } = await start({ token: FAKE_TOKEN })
+    const bearer = await mcpBearer(w)
+    const made = await mcpSession(w, bearer)
+    assert.equal((await callTool(w, bearer, 'fluxer_find', {}, made)).status, 200)
+    const forged = await callTool(w, bearer, 'fluxer_find', {}, 'forged-session-id')
+    assert.equal(forged.status, 404)
+    assert.match(forged.text, /Unknown MCP session/)
+    // No session id at all is still allowed (the caller is then its bearer token).
+    assert.equal((await callTool(w, bearer, 'fluxer_find', {})).status, 200)
   })
 })

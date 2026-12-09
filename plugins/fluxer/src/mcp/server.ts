@@ -9,6 +9,7 @@ import type { HttpAnswer, OAuthServer } from './oauth'
 export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 const MAX_MCP_BODY = 16 * 1024 * 1024
 const MAX_OAUTH_BODY = 64 * 1024
+const MAX_SESSIONS = 1000
 
 export type ToolResult = { text: string; isError?: boolean }
 
@@ -58,6 +59,8 @@ export class McpHttpServer {
   private server: Server | null = null
   private boundPort = 0
   private oauthServer: OAuthServer | null = null
+  /** The Mcp-Session-Id values this server gave out; any other id is refused. */
+  private readonly sessions = new Set<string>()
 
   constructor(private readonly options: McpServerOptions) {}
 
@@ -219,11 +222,24 @@ export class McpHttpServer {
     // A new session at initialize; later calls bring it back in Mcp-Session-Id.
     const initializing = messages.some((message) => (message as JsonRpcRequest)?.method === 'initialize')
     const sent = request.headers['mcp-session-id']
-    const session = initializing
-      ? randomBytes(18).toString('base64url')
-      : typeof sent === 'string' && /^[\x21-\x7e]{1,128}$/.test(sent)
-        ? sent
-        : null
+    let session: string | null = null
+    if (initializing) {
+      session = randomBytes(18).toString('base64url')
+      this.sessions.add(session)
+      while (this.sessions.size > MAX_SESSIONS) {
+        const oldest = this.sessions.values().next().value
+        if (oldest === undefined) break
+        this.sessions.delete(oldest)
+      }
+    } else if (sent !== undefined) {
+      // A session id this server never gave (or forgot) is refused, as the spec asks: the client
+      // starts over with initialize. A made-up id cannot pose as a fresh session.
+      if (typeof sent !== 'string' || !this.sessions.has(sent)) {
+        send(response, { status: 404, json: rpcError(null, -32001, 'Unknown MCP session; send initialize again') })
+        return
+      }
+      session = sent
+    }
     const caller: ToolCaller = {
       session: session
         ? `session:${session}`
