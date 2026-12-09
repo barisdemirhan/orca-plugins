@@ -916,7 +916,7 @@ describe('owner pairing', () => {
     assert.equal(state.owner.claimPending, false)
     assert.equal(prompts(w)[0]!.includes(`"admin_grant":`), false)
   })
-  test('code + extra text and code + period are swallowed as wrong tries, with a reaction; neither reaches the agent', async () => {
+  test('code + extra text and code + period are held back with a reaction, not counted as wrong tries; neither reaches the agent', async () => {
     const { worker: w, sockets, requests, code } = await waiting()
     const send = (s: number, message: unknown) => sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s, d: message })
     send(2, { ...mention, id: '611', content: `<@100> ${code} lütfen` })
@@ -933,14 +933,18 @@ describe('owner pairing', () => {
     assert.match(prompts(w)[0]!, /"message_id": "615"/)
     const state = await w.request('state.get')
     assert.deepEqual(state.config.ownerUsers, [], 'a code with extra text paired someone')
-    assert.equal(state.owner.claimPending, true, 'four wrong tries void nothing yet')
+    assert.equal(state.owner.claimPending, true)
     const seen = [...prompts(w), JSON.stringify(w.host.data().storage), ...w.logs].join('\n')
     for (const form of [code, code.replace('-', ''), code.toLowerCase()]) {
       assert.equal(seen.includes(form), false, 'the code reached the agent, storage or the log')
     }
-    // The fifth try voids the code.
+    // A fifth such message is held back too, and the code still waits: only a wrong code sent
+    // alone is a wrong try.
     send(7, { ...mention, id: '616', content: `<@100> ${code}!` })
-    await until(() => w.logs.some((line) => line.includes('too many wrong codes')), 'the void')
+    await until(() => reactions(requests).some((line) => line.includes('/616/reactions/⚠️')), 'the fifth reaction')
+    assert.equal((await w.request('state.get')).owner.claimPending, true)
+    assert.equal(w.logs.some((line) => line.includes('too many wrong codes')), false)
+    assert.equal(prompts(w).length, 1)
   })
 
   test('a code mentioned in a channel outside allowedChannels pairs nobody and reaches nobody', async () => {
@@ -1397,6 +1401,28 @@ describe('owner code never reaches the agent', () => {
     for (const form of [code, next]) {
       assert.equal(prompts(w).join('\n').includes(form.slice(0, 4)), false, 'the code reached the agent')
     }
+  })
+
+  test('R3-E: code-like words and ticket ids reach the agent with no reaction while a code waits', async () => {
+    const { worker: w, sockets, requests } = await waitingClaim()
+    const texts = ['<@100> please check the DATABASE', '<@100> look at TASK-2345', '<@100> KUBERNETES is down', '<@100> FEATURES list?', '<@100> one more']
+    texts.forEach((t, i) =>
+      sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2 + i, d: { ...mention, id: `88${i}`, author: { id: '2', username: 'mehmet' }, content: t } })
+    )
+    await until(() => prompts(w).length === 5, 'all five mentions')
+    assert.equal(reactions(requests).some((line) => line.includes('⚠️')), false)
+    assert.equal((await w.request('state.get')).owner.claimPending, true)
+  })
+
+  test('a wrong code sent alone is a wrong try; five of them void the code', async () => {
+    const { worker: w, sockets, requests, code } = await waitingClaim()
+    const wrong = code.startsWith('A') ? 'BBBB-CCCC' : 'AAAA-BBBB'
+    for (let i = 0; i < 5; i += 1) {
+      sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2 + i, d: { ...mention, id: `89${i}`, content: i === 4 ? `<@100> \`${wrong}\`` : `<@100> ${wrong}` } })
+    }
+    await until(() => w.logs.some((line) => line.includes('too many wrong codes')), 'the void')
+    assert.equal(reactions(requests).filter((line) => line.includes('⚠️')).length, 5)
+    assert.equal(prompts(w).length, 0)
   })
 
   test('a code in backticks is an exact match and pairs', async () => {
