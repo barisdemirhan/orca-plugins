@@ -113,7 +113,8 @@ Bot, `--bot` ile seçilen Orca botunun adını (`bot.json` içindeki `name`) ve 
 
 Bot şu durumlarda Orca botunu uyandırır: bottan bahsedildiğinde, botun mesajına yanıt verildiğinde, botun takip ettiği bir konuya yazıldığında ve DM geldiğinde. Dakikada en çok 30 uyandırma yapılır; aynı mesaj iki kez işlenmez.
 
-- **DM'ler:** Yalnız `dmAllowedUsers` listesindeki kullanıcıların ve sahiplerin DM'leri botu uyandırır. Liste boşsa ve sahip yoksa hiçbir DM ajanı uyandırmaz; DM'ler yalnız eşleştirme kodu için kullanılır. Sahip eşleşince listeye eklenir.
+- **DM'ler:** Yalnız `dmAllowedUsers` listesindeki kullanıcıların ve sahiplerin DM'leri botu uyandırır. Liste boşsa yalnız sahipler yazabilir; sahip de yoksa hiçbir DM ajanı uyandırmaz ve DM'ler yalnız eşleştirme kodu için kullanılır. Sahip eşleşince listeye eklenir. Liste panelden düzenlenir.
+- **0.2.x'ten yükseltirken:** 0.2.x'te boş `dmAllowedUsers` "herkes" demekti; 0.3.0'da "yalnız sahipler" demek. Herkesten DM almak isteyen kurulumlar kişileri panelden listeye eklemeli.
 - **`webhook.call` ve Orca Cloud:** Uyandırma Orca Cloud üzerinden gider. Her isteğin gövdesi (Fluxer mesajı ve yazarı) bulutta 7 gün tutulur. Bunu istemiyorsanız panelden `agent.launch` yolunu seçin; o yol bu bilgisayarda sade bir ajan başlatır, bir Orca botu değil.
 - Ajana yanıtını `fluxer_post` ile `reply_to` vererek aynı konuya yazması söylenir. 👀 iletildiğini, ✅ yanıtlandığını gösterir.
 

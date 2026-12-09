@@ -320,7 +320,7 @@ function TriggerCard({ current }: { current: FluxerState }) {
           </Button>
         ) : null}
         <Input
-          label="Answer DMs only from these users (ids, comma separated; empty: everyone)"
+          label="Answer DMs only from these users (ids, comma separated; empty: only owners)"
           value={dmUsers}
           placeholder="123456789012345678, …"
           disabled={!config.respondToDMs}
