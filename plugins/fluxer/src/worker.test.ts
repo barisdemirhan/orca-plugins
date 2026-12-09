@@ -1243,6 +1243,73 @@ describe('setup code file', () => {
   })
 })
 
+describe('owner code never reaches the agent', () => {
+  async function waitingClaim() {
+    const started = await start({ token: FAKE_TOKEN, config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude', reactions: true } })
+    await until(() => started.sockets.length === 1, 'the gateway socket')
+    handshake(started.sockets[0]!)
+    const { code } = await started.worker.request('owner.claim')
+    return { ...started, code }
+  }
+
+  test('R-E1: the code with separators in a mention is held back as a wrong try', async () => {
+    const { worker: w, sockets, requests, code } = await waitingClaim()
+    const [a, b] = [code.slice(0, 4), code.slice(5)]
+    // Five tries, the most a code survives; each hides the code behind other separators.
+    const forms = [`${a} ${b}`, `${a}_${b}`, `${a}.${b}`, `${a}\u200b${b}`, `see \`${a.split('').join(' ')}\` ${b} ok`]
+    forms.forEach((form, index) =>
+      sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2 + index, d: { ...mention, id: `97${index}`, content: `<@100> ${form}` } })
+    )
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 20, d: { ...mention, id: '979', content: '<@100> plain question' } })
+    await until(() => prompts(w).length === 1, 'the plain mention')
+    assert.match(prompts(w)[0]!, /"message_id": "979"/)
+    const seen = prompts(w).join('\n')
+    for (const half of [a, b]) {
+      assert.equal(seen.includes(half), false, 'half of the code reached the agent')
+    }
+    assert.ok(reactions(requests).some((line) => line.includes('/970/reactions/⚠️')))
+  })
+
+  test('R-E2: a reply to the bot or a post in a followed thread with the code pairs; it never reaches the agent', async () => {
+    const { worker: w, sockets, requests, code } = await waitingClaim()
+    const reply = {
+      ...mention,
+      id: '981',
+      content: code,
+      mentions: [],
+      referenced_message: { id: '980', channel_id: '200', author: { id: '100', username: 'orcabot' }, content: 'hi' }
+    }
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: reply })
+    await until(() => reactions(requests).some((line) => line.includes('/981/reactions/✅')), 'the pairing by reply')
+    assert.deepEqual((await w.request('state.get')).config.ownerUsers, ['1'])
+    assert.equal(prompts(w).length, 0)
+
+    // A followed thread: the bot follows a thread after a mention there.
+    const { code: next } = await w.request('owner.claim')
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 3, d: { ...mention, id: '982', channel_id: '210', channel_type: 11, content: '<@100> start' } })
+    await until(() => prompts(w).length === 1, 'the thread mention')
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 4, d: { ...mention, id: '983', channel_id: '210', channel_type: 11, mentions: [], author: { id: '2', username: 'mehmet' }, content: `${next} please` } })
+    await until(() => reactions(requests).some((line) => line.includes('/983/reactions/⚠️')), 'the wrong try in the thread')
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 5, d: { ...mention, id: '984', channel_id: '210', channel_type: 11, mentions: [], author: { id: '2', username: 'mehmet' }, content: next } })
+    await until(() => reactions(requests).some((line) => line.includes('/984/reactions/✅')), 'the pairing in the thread')
+    assert.equal(prompts(w).length, 1)
+    for (const form of [code, next]) {
+      assert.equal(prompts(w).join('\n').includes(form.slice(0, 4)), false, 'the code reached the agent')
+    }
+  })
+
+  test('a code in backticks is an exact match and pairs', async () => {
+    const { worker: w, sockets, requests, code } = await waitingClaim()
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: { ...mention, id: '991', content: `<@100> \`${code}\`` } })
+    await until(() => reactions(requests).some((line) => line.includes('/991/reactions/✅')), 'the pairing')
+    assert.deepEqual((await w.request('state.get')).config.ownerUsers, ['1'])
+    const { code: fenced } = await w.request('owner.claim')
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 3, d: dm('992', '5', `\`\`\`${fenced.toLowerCase()}\`\`\``) })
+    await until(() => reactions(requests).some((line) => line.includes('/992/reactions/✅')), 'the fenced pairing')
+    assert.deepEqual((await w.request('state.get')).config.ownerUsers, ['1', '5'])
+  })
+})
+
 describe('MCP sessions', () => {
   test('a session id the server never gave is refused with 404; a given one works', async () => {
     const { worker: w } = await start({ token: FAKE_TOKEN })

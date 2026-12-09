@@ -5,7 +5,7 @@ import { chmod, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/p
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
-import { classifyMessage, mentionsUser, RecentIds, stripMention } from './filter'
+import { classifyMessage, RecentIds, stripMention, type FilterConfig } from './filter'
 import { FluxerGateway, realTimers, type GatewayState, type SocketFactory, type SocketLike, type Timers } from './fluxer/gateway'
 import {
   DEFAULT_SERVER_URL,
@@ -221,6 +221,11 @@ function parseOAuthState(raw: unknown): OAuthState {
   }
 }
 
+/** The text without one pair of surrounding backticks (`CODE` or ```CODE```). */
+export function unquoteCode(text: string): string {
+  return text.trim().replace(/^(`{1,3})([^`]*)\1$/, '$2').trim()
+}
+
 const CODE_LIKE = /[A-HJ-NP-Z2-9]{4}-?[A-HJ-NP-Z2-9]{4}/
 
 /**
@@ -228,6 +233,10 @@ const CODE_LIKE = /[A-HJ-NP-Z2-9]{4}-?[A-HJ-NP-Z2-9]{4}/
  * code-shaped word with a dash, a digit or in capitals. Plain lower-case words ("strength") are not.
  */
 export function looksLikeCode(text: string, code: string): boolean {
+  // The code with anything between its characters: spaces, dots, underscores, zero-width spaces.
+  if (text.toUpperCase().replace(/[^A-Z0-9]/g, '').includes(code)) {
+    return true
+  }
   for (const word of text.split(/[^A-Za-z0-9-]+/)) {
     const upper = word.toUpperCase()
     if (upper.replace(/-/g, '').includes(code)) {
@@ -549,15 +558,7 @@ class FluxerPlugin {
     if (await this.ownerPairing(message, bot)) {
       return
     }
-    const wake = classifyMessage(message, {
-      botUserId: bot.id,
-      respondToDMs: this.config.respondToDMs,
-      ignoreBots: this.config.ignoreBots,
-      followedThreads: this.followed,
-      allowedChannels: new Set(this.config.allowedChannels),
-      // DMs only from listed people and owners; with neither, no DM wakes the agent.
-      dmAllowedUsers: new Set([...this.config.dmAllowedUsers, ...this.config.ownerUsers])
-    })
+    const wake = classifyMessage(message, this.filterConfig(bot))
     if (!wake || !this.recent.add(message.id)) {
       return
     }
@@ -595,13 +596,26 @@ class FluxerPlugin {
     this.publish()
   }
 
+  private filterConfig(bot: FluxerUser): FilterConfig {
+    return {
+      botUserId: bot.id,
+      respondToDMs: this.config.respondToDMs,
+      ignoreBots: this.config.ignoreBots,
+      followedThreads: this.followed,
+      allowedChannels: new Set(this.config.allowedChannels),
+      // DMs only from listed people and owners; with neither, no DM wakes the agent.
+      dmAllowedUsers: new Set([...this.config.dmAllowedUsers, ...this.config.ownerUsers])
+    }
+  }
+
   // ---- owner pairing and admin grants ----
 
   /**
-   * While an owner code waits, a DM, or a mention in a channel the bot may answer in, that is the
-   * code alone pairs its sender as owner. A DM or mention that only contains something code-like
-   * ("ABCD-EFGH please", "ABCD-EFGH.") counts as a wrong try. None of these, and no DM meanwhile,
-   * reach the agent. True when the message was used here.
+   * While an owner code waits, a DM, or a channel message that would wake the agent (a mention, a
+   * reply to the bot, a post in a followed thread), that is the code alone, bare or in backticks,
+   * pairs its sender as owner. One that only contains the code or something code-like ("ABCD-EFGH
+   * please", "ABCD EFGH", "A.B.C.D-E_F_G_H") counts as a wrong try. None of these, and no DM
+   * meanwhile, reach the agent. True when the message was used here.
    */
   private async ownerPairing(message: MessageCreateEvent, bot: FluxerUser): Promise<boolean> {
     const claim = this.ownerClaim
@@ -618,25 +632,21 @@ class FluxerPlugin {
       return false
     }
     const isDm = !message.guild_id
-    if (!isDm) {
-      if (!mentionsUser(message, bot.id)) {
-        return false
-      }
-      const allowed = this.config.allowedChannels
-      if (allowed.length > 0 && !allowed.includes(message.channel_id)) {
-        // The bot does not answer here, so it does not pair here either; the filter drops it.
-        return false
-      }
+    // A channel message the agent would not see (outside allowedChannels, no mention, reply or
+    // followed thread) is left to the filter, which drops it; the bot does not pair there.
+    if (!isDm && !classifyMessage(message, this.filterConfig(bot))) {
+      return false
     }
     const text = stripMention(message.content ?? '', bot.id)
-    const exact = OWNER_CODE_PATTERN.test(text.toUpperCase())
+    const bare = unquoteCode(text).toUpperCase()
+    const exact = OWNER_CODE_PATTERN.test(bare)
     if (!exact && !looksLikeCode(text, claim.code)) {
       return isDm
     }
     if (!this.recent.add(message.id)) {
       return true
     }
-    if (!exact || !safeEqual(text.toUpperCase().replace('-', ''), claim.code)) {
+    if (!exact || !safeEqual(bare.replace('-', ''), claim.code)) {
       claim.failures += 1
       if (claim.failures >= MAX_OWNER_CLAIM_FAILURES) {
         this.ownerClaim = null
