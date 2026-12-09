@@ -339,6 +339,13 @@ describe('fluxer-setup end to end', () => {
     assert.match(again.stdout, /the plugin already has its address and signing secret/)
     assert.match(again.stdout, /✓ signed in/)
     assert.match(again.stdout, /✓ owner baris/)
+    // With an owner in place, setup does not pair another one; it points at the panel instead.
+    assert.equal(again.stdout.includes('Owner code:'), false)
+    assert.match(again.stdout, /To add another owner: open the Fluxer panel in Orca → Owner → "Pair another owner"/)
+    const owner = await e2e.setup(['owner', '--bot', 'Hoshi'])
+    assert.equal(owner.code, 0, owner.stderr)
+    assert.equal(owner.stdout.includes('Owner code:'), false)
+    assert.match(owner.stdout, /Pair another owner/)
     assert.equal((await e2e.orcaState()).automations.length, 1)
     assert.equal((await e2e.orcaState()).calls.filter((call) => call.join(' ').startsWith('bot tools connect')).length, 1)
     await e2e.assertNoLeaks()
@@ -398,6 +405,32 @@ describe('fluxer-setup end to end', () => {
     assert.equal(reset.stdout.includes('"fluxer" tool and its sign-in'), false)
     assert.match(reset.stderr + reset.stdout, /kept Hoshi's "fluxer" tool: it points at https:\/\/elsewhere\.example\.test\/mcp/)
     assert.equal((await e2e.orcaState()).calls.some((call) => call.join(' ').startsWith('bot tools rm')), false)
+    await e2e.assertNoLeaks()
+  })
+
+  test('reset, then setup: the start-over flow pairs a new owner after the old one is gone', async () => {
+    const e2e = await world()
+    const first = await e2e.setup(['--bot', 'Hoshi', '--server', SERVER], SECRETS, (code) => e2e.dmFromOwner(code))
+    assert.equal(first.code, 0, first.stderr)
+    assert.deepEqual((await e2e.w.request('state.get')).config.ownerUsers, ['7'])
+
+    const reset = await e2e.setup(['reset', '--bot', 'Hoshi'])
+    assert.equal(reset.code, 0, reset.stderr)
+    assert.ok(reset.stdout.includes('plugin: owners (1)'))
+    assert.deepEqual((await e2e.w.request('state.get')).config.ownerUsers, [])
+
+    // A different person pairs on the fresh setup: after reset, setup may pair the first owner again.
+    const again = await e2e.setup(['--bot', 'Hoshi', '--server', SERVER], SECRETS, (code) =>
+      e2e.sockets.at(-1)!.server({
+        op: 0,
+        t: 'MESSAGE_CREATE',
+        s: 3,
+        d: { id: '9888', channel_id: '701', guild_id: null, channel_type: 1, author: { id: '8', username: 'ayse' }, content: code }
+      })
+    )
+    assert.equal(again.code, 0, again.stderr)
+    assert.match(again.stdout, /✓ Owner\s+ayse/)
+    assert.deepEqual((await e2e.w.request('state.get')).config.ownerUsers, ['8'])
     await e2e.assertNoLeaks()
   })
 

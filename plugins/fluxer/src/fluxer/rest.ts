@@ -200,6 +200,11 @@ export class FluxerRest {
     })
   }
 
+  /** Opens (or finds) the DM channel with a user. */
+  openDm(userId: string): Promise<FluxerChannel> {
+    return this.request('POST', '/users/@me/channels', { body: { recipient_id: userId } })
+  }
+
   leaveThread(threadId: string): Promise<null> {
     return this.request('DELETE', `/channels/${threadId}/thread-members/@me`)
   }

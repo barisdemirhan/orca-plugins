@@ -18,6 +18,7 @@ const TOOL_NAME = 'fluxer'
 const POLL_MS = Number(process.env.FLUXER_SETUP_POLL_MS) || 2000
 // The plugin writes each setup code here (mode 0600), on the host it runs on.
 const SETUP_CODE_FILE = '.orca/fluxer/setup-code'
+const ANOTHER_OWNER = 'To add another owner: open the Fluxer panel in Orca → Owner → "Pair another owner".'
 const MANUAL_PROFILE = "Fluxer → User Settings → Developer → Applications → your bot's application → Bot profile"
 
 const HELP = `fluxer-setup: connect a Fluxer bot to an Orca bot
@@ -25,7 +26,7 @@ const HELP = `fluxer-setup: connect a Fluxer bot to an Orca bot
 Usage:
   fluxer-setup [install] --bot <Orca bot> [options]   set up, or finish a half-done setup
   fluxer-setup status    --bot <Orca bot> [options]   what is set up and what is missing
-  fluxer-setup owner     --bot <Orca bot> [options]   a new owner pairing code (owner status: show owners)
+  fluxer-setup owner     --bot <Orca bot> [options]   pair the first owner (owner status: show owners)
   fluxer-setup identity  --bot <Orca bot> [options]   apply the Orca bot's name and avatar again
   fluxer-setup reset     --bot <Orca bot> [options]   remove everything this setup added
 
@@ -553,11 +554,13 @@ async function stepInvite(ctx) {
   return state
 }
 
-async function stepOwner(ctx, options, { fresh = false } = {}) {
+async function stepOwner(ctx, options) {
   step('Owner')
   let owner = await ctx.setup.call('owner.status')
-  if (owner.users.length > 0 && !fresh) {
+  if (owner.users.length > 0) {
+    // Setup pairs only the first owner; more come from the panel, where a person is at the screen.
     done(`owner ${owner.users.map((user) => user.name ?? user.id).join(', ')}`)
+    out(`  ${ANOTHER_OWNER}`)
     return owner
   }
   const claim = await ctx.setup.call('owner.claim')
@@ -691,7 +694,7 @@ async function main() {
       const owner = await ctx.setup.call('owner.status')
       out(owner.users.length ? `Owners: ${owner.users.map((user) => `${user.name ?? '?'} (${user.id})`).join(', ')}` : 'No owner yet: the admin tools are off.')
       if (owner.claimPending) out('A pairing code is waiting for a DM.')
-    } else if (command === 'owner') await stepOwner(ctx, options, { fresh: true })
+    } else if (command === 'owner') await stepOwner(ctx, options)
   } finally {
     ctx.close()
   }

@@ -1152,26 +1152,93 @@ describe('reset', () => {
 })
 
 describe('/setup and owners', () => {
-  test('/setup config.save cannot add owners or DM users; removing them works; the panel may still add DM users', async () => {
+  test('/setup config.save cannot add or remove owners or DM users; the panel can', async () => {
     const { worker: w } = await start({ config: { ownerUsers: ['7'], dmAllowedUsers: ['7', '8'] } })
     const setup = await setupSession(w)
-    for (const input of [{ ownerUsers: ['7', '66'] }, { ownerUsers: ['66'] }, { dmAllowedUsers: ['7', '8', '66'] }]) {
+    for (const input of [
+      { ownerUsers: ['7', '66'] },
+      { ownerUsers: ['66'] },
+      { ownerUsers: [] },
+      { dmAllowedUsers: ['7', '8', '66'] },
+      { dmAllowedUsers: ['7'] },
+      { dmAllowedUsers: [] }
+    ]) {
       const refused = await post(w, '/setup', { session: setup, action: 'config.save', input })
       assert.equal(refused.status, 400, JSON.stringify(input))
-      assert.match(String(refused.json.error), /cannot add to (ownerUsers|dmAllowedUsers)/)
+      assert.match(String(refused.json.error), /cannot change (ownerUsers|dmAllowedUsers)/)
     }
     let config = (await w.request('state.get')).config
     assert.deepEqual([config.ownerUsers, config.dmAllowedUsers], [['7'], ['7', '8']])
-
-    const removed = await post(w, '/setup', { session: setup, action: 'config.save', input: { ownerUsers: [], dmAllowedUsers: ['7'] } })
-    assert.equal(removed.status, 200)
+    // The same lists sent back unchanged (as a full settings save does) and other settings still save.
+    const same = await post(w, '/setup', { session: setup, action: 'config.save', input: { ownerUsers: ['7'], dmAllowedUsers: ['8', '7'], reactions: false } })
+    assert.equal(same.status, 200)
+    assert.equal((await w.request('state.get')).config.reactions, false)
+    // The panel (Orca's own window) is not /setup: a person adds and removes there.
+    await w.request('config.save', { ownerUsers: [], dmAllowedUsers: ['7', '9'] })
     config = (await w.request('state.get')).config
-    assert.deepEqual([config.ownerUsers, config.dmAllowedUsers], [[], ['7']])
-    // Other settings still save over /setup.
-    assert.equal((await post(w, '/setup', { session: setup, action: 'config.save', input: { reactions: false } })).status, 200)
-    // The panel (Orca's own window) is not /setup: a person adds DM users there.
-    await w.request('config.save', { dmAllowedUsers: ['7', '9'] })
-    assert.deepEqual((await w.request('state.get')).config.dmAllowedUsers, ['7', '9'])
+    assert.deepEqual([config.ownerUsers, config.dmAllowedUsers], [[], ['7', '9']])
+  })
+
+  test('R-C: with an owner in place, /setup owner.claim is refused, so a stranger cannot pair through it; the panel still can', async () => {
+    const { worker: w, sockets } = await start({
+      token: FAKE_TOKEN,
+      config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude', ownerUsers: ['7'], dmAllowedUsers: ['7'] }
+    })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    const setup = await setupSession(w)
+    // The R-C chain: remove the owner over /setup, then claim; both steps are refused now.
+    const removal = await post(w, '/setup', { session: setup, action: 'config.save', input: { ownerUsers: [] } })
+    assert.equal(removal.status, 400)
+    const claim = await post(w, '/setup', { session: setup, action: 'owner.claim' })
+    assert.equal(claim.status, 400)
+    assert.match(String(claim.json.error), /already has an owner.*Pair another owner/)
+    assert.equal(claim.text.match(/[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}/), null, 'the refusal carries a code')
+    assert.equal((await w.request('state.get')).owner.claimPending, false)
+    // A stranger's DM with any code-shaped text is just a stranger's DM: no pairing, no wake.
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: dm('951', '66', 'ABCD-EFGH') })
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 3, d: { ...mention, id: '952' } })
+    await until(() => prompts(w).length === 1, 'the mention after the DM')
+    assert.deepEqual((await w.request('state.get')).config.ownerUsers, ['7'])
+    assert.equal(prompts(w).some((prompt) => prompt.includes('"message_id": "951"')), false)
+    // The panel, where a person is at the screen, may start another pairing.
+    const panelClaim = await w.request('owner.claim')
+    assert.match(panelClaim.code, /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/)
+  })
+
+  test('a new owner pairing (from the panel) tells the existing owners by DM, without the code', async () => {
+    const openedDms: string[] = []
+    const sent: { channel: string; content: string }[] = []
+    routes = (url, method, body) => {
+      if (url.pathname === '/api/v1/users/@me/channels' && method === 'POST') {
+        const recipient = (JSON.parse(body ?? '{}') as { recipient_id: string }).recipient_id
+        openedDms.push(recipient)
+        return Response.json({ id: `dm-${recipient}`, type: 1 })
+      }
+      if (/^\/api\/v1\/channels\/dm-\d+\/messages$/.test(url.pathname) && method === 'POST') {
+        sent.push({ channel: url.pathname.split('/')[4]!, content: (JSON.parse(body ?? '{}') as { content: string }).content })
+        return Response.json({ id: '1', channel_id: 'x', content: '' })
+      }
+      return null
+    }
+    const { worker: w, sockets, requests } = await start({
+      token: FAKE_TOKEN,
+      config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude', ownerUsers: ['7', '8'], dmAllowedUsers: ['7', '8'] }
+    })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    const { code } = await w.request('owner.claim')
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: dm('961', '9', code) })
+    await until(() => reactions(requests).some((line) => line.includes('/961/reactions/✅')), 'the pairing')
+    await until(() => sent.length === 2, 'the owner notices')
+    assert.deepEqual(openedDms.sort(), ['7', '8'])
+    for (const notice of sent) {
+      assert.match(notice.content, /user9 \(id 9\) was just paired as an owner/)
+      for (const form of [code, code.replace('-', ''), code.toLowerCase()]) {
+        assert.equal(notice.content.includes(form), false, 'the notice carries the code')
+      }
+    }
+    assert.deepEqual((await w.request('state.get')).config.ownerUsers, ['7', '8', '9'])
   })
 })
 

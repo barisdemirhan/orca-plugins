@@ -657,6 +657,7 @@ class FluxerPlugin {
       return true
     }
     this.ownerClaim = null
+    const previousOwners = this.config.ownerUsers
     const add = (list: string[]): string[] => [...new Set([...list, author.id])]
     this.config = this.validateConfig({
       ...this.config,
@@ -669,8 +670,48 @@ class FluxerPlugin {
     await this.orca.storage.set(KEY.ownerNames, this.ownerNames)
     this.orca.log(`owner paired: ${author.username} (${author.id})`)
     await this.react(message.channel_id, message.id, DONE)
+    await this.tellOwners(previousOwners, author)
     this.publish()
     return true
+  }
+
+  /**
+   * Tells the owners there were before a pairing who the new owner is, by DM, so a pairing they did
+   * not expect does not go unnoticed. The message never holds the code.
+   */
+  private async tellOwners(owners: string[], added: FluxerUser): Promise<void> {
+    const rest = this.rest
+    if (!rest) {
+      return
+    }
+    for (const owner of owners) {
+      if (owner === added.id) {
+        continue
+      }
+      try {
+        const dm = await rest.openDm(owner)
+        await rest.createMessage(dm.id, {
+          content: `Fluxer bot: ${added.username} (id ${added.id}) was just paired as an owner. If you did not expect this, remove them in the Fluxer panel in Orca.`
+        })
+      } catch (error) {
+        this.orca.log(`owner pairing: could not tell owner ${owner}: ${describe(error)}`)
+      }
+    }
+  }
+
+  /**
+   * `owner.claim` over /setup: only while the bot has no owner. A shell on this host may be an agent
+   * a stranger talked into running commands; with an owner in place, more owners are paired from the
+   * Fluxer panel, or after `plugin.reset` on a fresh setup.
+   */
+  private newSetupOwnerClaim(): OwnerClaim {
+    if (this.config.ownerUsers.length > 0) {
+      throw hostCode(
+        'invalid_params',
+        'This bot already has an owner, so /setup cannot pair another one. Pair more owners with "Pair another owner" in the Fluxer panel in Orca.'
+      )
+    }
+    return this.newOwnerClaim()
   }
 
   private newOwnerClaim(): OwnerClaim {
@@ -1088,7 +1129,7 @@ class FluxerPlugin {
       'oauth.approve': (input) => this.approveSignIn(input.authorizationUrl),
       'identity.sync': () => this.identitySyncNow(),
       'identity.avatar': () => this.identityAvatar(),
-      'owner.claim': async () => this.newOwnerClaim(),
+      'owner.claim': async () => this.newSetupOwnerClaim(),
       'owner.status': async () => this.ownerState(),
       'plugin.reset': () => this.resetPlugin()
     }
@@ -1188,17 +1229,24 @@ class FluxerPlugin {
   }
 
   /**
-   * `config.save` over /setup: like the panel's, except that it cannot add anyone to ownerUsers or
-   * dmAllowedUsers. A shell on this host may be an agent a stranger talked into running commands,
-   * so owners join only through the owner code sent from Fluxer. Removing ids is fine.
+   * `config.save` over /setup: like the panel's, except that it cannot change ownerUsers or
+   * dmAllowedUsers at all. A shell on this host may be an agent a stranger talked into running
+   * commands, so owners join only through the owner code sent from Fluxer, and owners and DM users
+   * are removed in the Fluxer panel or with `plugin.reset`.
    */
   private async saveSetupConfig(input: Partial<FluxerConfig>): Promise<FluxerState> {
     for (const key of ['ownerUsers', 'dmAllowedUsers'] as const) {
       const ids = input[key]
-      if (Array.isArray(ids) && ids.some((id) => !this.config[key].includes(String(id)))) {
+      if (ids === undefined) {
+        continue
+      }
+      const current = this.config[key]
+      const same =
+        Array.isArray(ids) && ids.length === current.length && ids.every((id) => current.includes(String(id)))
+      if (!same) {
         throw hostCode(
           'invalid_params',
-          `/setup cannot add to ${key}. An owner pairs by sending the owner code to the bot (fluxer-setup owner); ${key === 'dmAllowedUsers' ? 'owners are allowed to DM, and others are added in the Fluxer panel' : 'removing ids is allowed here'}.`
+          `/setup cannot change ${key}. Owners pair by sending the owner code to the bot; owners and DM users are added or removed in the Fluxer panel in Orca.`
         )
       }
     }
