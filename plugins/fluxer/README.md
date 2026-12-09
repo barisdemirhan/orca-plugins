@@ -39,7 +39,7 @@ Komut sırayla şunları yapar. Biten adımları atlar, yarım kalanı tamamlar;
 2. Orca botuna `Fluxer · Hoshi` adlı `webhook.call` otomasyonunu ekler. Otomasyonun webhook adresini ve imza sırrını gizli girişle ister, eklentiye bağlar.
 3. Bota `fluxer` MCP aracını ekler ve oturumunu **yapıştırma gerektirmeden** açar.
 4. Botun adını ve avatarını Fluxer'daki her sunucuya uygular.
-5. Tek tıklık **davet bağlantısını** ve **sahip eşleştirme kodunu** yazar, sonra DM'i bekler.
+5. Tek tıklık **davet bağlantısını** ve **sahip eşleştirme kodunu** yazar, sonra DM'i bekler. Botun zaten bir sahibi varsa bu adımı atlar ve ikinci bir sahibin panelden nasıl eklendiğini söyler.
 
 Sırlar ortam değişkenlerinden de okunabilir: `FLUXER_BOT_TOKEN`, `FLUXER_WEBHOOK_URL`, `FLUXER_WEBHOOK_SECRET`. Komut bunları hiçbir çıktıya, günlüğe ya da komut satırı argümanına yazmaz; yalnız eklentiye gönderir. Eklenti onları işletim sisteminin anahtar deposunda tutar.
 
@@ -52,7 +52,7 @@ Son olarak komut, botun genel profili için elle yapılacak tek adımı yazar ve
 | Komut | Ne yapar |
 | --- | --- |
 | `fluxer-setup status --bot Hoshi` | Neyin kurulu, neyin eksik olduğunu gösterir. |
-| `fluxer-setup owner --bot Hoshi` | Yeni bir sahip eşleştirme kodu üretir. `owner status` sahipleri listeler. |
+| `fluxer-setup owner --bot Hoshi` | İlk sahip için eşleştirme kodu üretir; sahip varsa panel yolunu söyler. `owner status` sahipleri listeler. |
 | `fluxer-setup identity --bot Hoshi` | Orca botunun adını ve avatarını yeniden uygular. |
 | `fluxer-setup reset --bot Hoshi` | Kurulumun eklediği her şeyi kaldırır (aşağıda). |
 
@@ -61,6 +61,8 @@ Hepsi `--environment <ad> --ssh <sunucu>` alır. `--setup-url` eklentinin kurulu
 ### Sıfırlama
 
 `fluxer-setup reset --bot Hoshi` şunları kaldırır ve kaldırdıklarını listeler: `Fluxer · Hoshi` otomasyonu, botun `fluxer` aracı ve oturumu, eklentinin ayarları, bot token'ı, imza sırrı, MCP oturumları, sahipler ve bekleyen eşleştirme kodu.
+
+Baştan kurmak için önce `fluxer-setup reset`, sonra `fluxer-setup` çalıştırın; sahipler de silindiği için yeni kurulum yeniden ilk sahibi eşleştirir.
 
 Orca botuna, Fluxer uygulamasına ve eklentinin kendisine dokunmaz. Onları silmek isterseniz:
 
@@ -93,9 +95,11 @@ Yönetim izinlerini vermek istemiyorsanız davet ekranında işaretlerini kaldı
 
 Sahip, botun yönetim araçlarını kullanabilen Fluxer kullanıcısıdır. Sahip yoksa yönetim araçları kapalıdır.
 
-- **Eşleştirme:** `fluxer-setup` (ya da `fluxer-setup owner`) tek kullanımlık bir kod üretir. Kod 10 dakika geçerlidir; 5 hatalı denemede geçersiz olur. Kodu doğru gönderen ilk kişi sahip olur ve DM izin listesine (`dmAllowedUsers`) eklenir. Sahip yalnız bu yolla eklenir: kurulum ucu ve `fluxer-setup` sahip ya da DM kullanıcısı ekleyemez, yalnız silebilir.
-- **Kod beklenirken:** Kodu andıran bir parça içeren her DM ve bahsetme (mention) ajana gitmeden yutulur. Mesaj yalnız koddan oluşuyorsa kod olarak denenir; "kod + ek metin", "kod." gibi benzeyen ama tam tutmayan mesajlar yanlış deneme sayılır ve bot ⚠️ tepkisi verir. Kod hiçbir zaman ajana giden metne girmez.
-- **Kodu DM ile gönderin.** DM dışında kod yalnız bottan bahsedilen ve `allowedChannels` içindeki bir kanalda kabul edilir (liste boşsa her kanalda). Orada o kanaldaki herkes kodu görür ve 10 dakika içinde sizden önce kullanabilir; izinli olmayan kanallardaki kod kimseyi eşleştirmez ve ajana da gitmez.
+- **İlk sahip:** Bot sahipsizken `fluxer-setup` (ya da `fluxer-setup owner`) tek kullanımlık bir kod üretir. Kod 10 dakika geçerlidir; 5 hatalı denemede geçersiz olur. Kodu doğru gönderen ilk kişi sahip olur ve DM izin listesine (`dmAllowedUsers`) eklenir.
+- **Sonraki sahipler:** Bir sahip varken kurulum ucu yeni eşleştirme kodu üretmez. İkinci sahip Orca'daki Fluxer panelinden eklenir: Owner → "Pair another owner". Sahip ve DM kullanıcısı silmek de yalnız panelden ya da `fluxer-setup reset` ile olur; kurulum ucu bu listeleri ne ekleyebilir ne silebilir.
+- **Haber:** Yeni bir sahip eşleşince var olan sahiplere bot DM ile kısa bir haber yollar: yeni sahibin adı ve kimliği. Haber kodu içermez. Beklemediğiniz bir sahip görürseniz panelden silin.
+- **Kod beklenirken:** Kodu andıran bir parça içeren her DM ve ajanı uyandıracak her kanal mesajı (bahsetme, bota yanıt, takip edilen konuya yazı) ajana gitmeden yutulur. Arama, harf ve rakam dışındaki her şey (boşluk, alt çizgi, nokta, ters tırnak, sıfır genişlikli boşluk) atılmış metinde yapılır. Mesaj yalnız koddan oluşuyorsa (ters tırnak içinde de olabilir) kod olarak denenir; "kod + ek metin", "ABCD EFGH" gibi benzeyen ama tam tutmayan mesajlar yanlış deneme sayılır ve bot ⚠️ tepkisi verir. Kod hiçbir zaman ajana giden metne girmez.
+- **Kodu DM ile gönderin.** DM dışında kod yalnız ajanı uyandıracak bir mesajda ve `allowedChannels` içindeki bir kanalda kabul edilir (liste boşsa her kanalda). Orada o kanaldaki herkes kodu görür ve 10 dakika içinde sizden önce kullanabilir; izinli olmayan kanallardaki kod kimseyi eşleştirmez ve ajana da gitmez.
 - **Araçlar:** `fluxer_admin_list` (kanalları ve üyeleri listeler), `fluxer_channel_create`, `fluxer_channel_edit`, `fluxer_role_set`, `fluxer_pin`, `fluxer_message_remove`, `fluxer_invite_create`.
 - **Yetki:** Ajan bu araçları yalnız sahibin gönderdiği bir mesajla uyandığında kullanabilir. O uyandırmayla bir `admin_grant` gelir; izin o mesaja, o yazara ve onu ilk kullanan MCP oturumuna bağlıdır ve 10 dakika geçerlidir. Aynı oturum o süre içinde birden çok işlem yapabilir ("üç kanal aç" gibi), başka bir oturum, başka birinin mesajı, başka bir mesajın izni ya da süresi geçmiş bir izin reddedilir. `fluxer-setup` otomasyonu her uyandırmayı yeni bir sohbette (`--runs-in new`) başlatır, böylece izin sonraki uyandırmalara taşınmaz.
 - **Sınır:** Yetki, sahibin mesajından sonra ajanın okuduğu içerikteki talimatlara karşı koruma sağlamaz. Sahip "şu kanalı oku ve özetle" dediğinde o kanalda yazan biri ajana yönetim işlemi yaptırmaya çalışabilir; izin süresince ajan bunu sahibin isteği sanabilir. Yönetim isteklerini dar tutun.
@@ -124,8 +128,9 @@ Ajan araçları: `fluxer_find`, `fluxer_read`, `fluxer_post` (konu açma, 4000 k
 
 - Bot token'ı ve imza sırrı yalnız işletim sisteminin anahtar deposunda tutulur (macOS Anahtar Zinciri, Windows DPAPI, Linux Secret Service). Anahtar deposu yoksa eklenti kaydetmeyi reddeder. Ajanlar token'ı hiç görmez.
 - MCP sunucusu ve kurulum ucu yalnız `127.0.0.1:39271` üzerinde dinler; loopback olmayan `Host` ya da `Origin` başlıklı istekleri reddeder. MCP çağrıları OAuth (PKCE) ister; diskte yalnız token karmaları tutulur.
-- Kurulum ucu her istekte bir kurulum kodu ister. Kod yalnız `POST /setup/code` yanıtında, yani kurulum komutunun terminaline döner; eklenti günlüğüne yazılmaz ve `fluxer-setup` onu hiçbir yere yazmaz. Kod 10 dakika geçerlidir, 5 hatalı denemede geçersiz olur.
-- Kurulum ucu sahip ya da DM kullanıcısı ekleyemez (`config.save` bunu açık bir hatayla reddeder); sahip yalnız Fluxer'dan eşleştirmeyle eklenir. Silme ve sıfırlama kurulum ucunda kalır.
+- Kurulum ucu bir kurulum kodu ister. `POST /setup/code` kodu HTTP yanıtında döndürmez; eklentinin veri dizinine, yalnız Orca kullanıcısının okuyabildiği bir dosyaya yazar: `~/.orca/fluxer/setup-code` (dizin 0700, dosya 0600). `fluxer-setup` kodu bu dosyadan, uzak kurulumda `ssh <sunucu> cat …` ile okur; kod komut satırı argümanına, çıktıya ve günlüğe girmez. Kod tek kullanımlıktır: ilk doğru kullanımda dosya silinir ve komut 10 dakikalık (her istekte uzayan) bir kurulum oturumuyla devam eder. Kullanılmayan kod 10 dakikada, 5 hatalı denemede, eklenti durunca ya da sıfırlanınca silinir.
+- Kurulum ucu sahip ve DM kullanıcısı listelerini değiştiremez (`config.save` bunu açık bir hatayla reddeder) ve bir sahip varken sahip eşleştirme kodu üretmez. Bu listeler panelden ya da `fluxer-setup reset` ile değişir; reset token'ı da sildiği için kurulum ucu üzerinden sahip zinciri kurulamaz.
+- MCP sunucusu yalnız kendi verdiği `Mcp-Session-Id` değerlerini kabul eder; bilinmeyen bir kimlik 404 alır.
 - Gizli değerleri soran sorular ham modda okunur: yazılan, silinen ya da yeniden çizilen hiçbir karakter ekrana gitmez, yalnız soru etiketi yazılır.
 
 ## Sorun giderme
@@ -164,7 +169,7 @@ Eklenti `@fluxerjs/core` yerine kendi küçük istemcisini kullanır: Node 22'ni
 
 - MCP portu 39271 sabittir; çakışırsa sunucu başlamaz.
 - Orca masaüstü uygulaması uzak sunucudaki eklentinin panelini göstermez ([docs/upstream-issue-draft.md](docs/upstream-issue-draft.md)); kurulum bu yüzden `fluxer-setup` ile yapılır.
-- Kurulum kodu, eklentinin sunucusunda `127.0.0.1:39271/setup/code` adresine istek atabilen her yerel süreç tarafından alınabilir. Kabuk erişimi olan bir ajan bununla ayarları değiştirebilir ya da sahip eşleştirme kodu üretebilir; sahip olmak için yine de kodun Fluxer'dan gönderilmesi gerekir.
+- Kurulum kodu dosyası Orca kullanıcısıyla aynı işletim sistemi kullanıcısı olarak çalışan her süreç tarafından okunabilir; kabuk erişimi olan bir ajan da buna dahildir. Böyle bir ajan ayarları değiştirebilir ya da sahipsiz bir botta ilk sahip kodunu üretebilir; sahip olmak için yine de kodun Fluxer'dan gönderilmesi gerekir. Sahip varken sahip listesine dokunamaz.
 - Yönetim izni, sahibin mesajından sonra ajanın okuduğu içerikteki talimatlara karşı koruma sağlamaz (bkz. "Sahip ve yönetim araçları").
 - `webhook.call` yolunda mesaj gövdeleri 7 gün Orca Cloud'da kalır.
 - Eklenti tek bir bot token'ı tutar.
