@@ -18,6 +18,41 @@
       ],
       "releases": [
         {
+          "version": "0.3.1",
+          "commit": "72c132196ef9633390c924265b66e406c57b9dd5",
+          "contentHash": "57b1f457579daa044277d759582f5799194c730e5f8cf86688be17bef10f741c",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.276",
+          "name": "Fluxer",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "Fluxer"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Fluxer"
+            },
+            {
+              "kind": "mcpServers",
+              "name": "fluxer",
+              "detail": "http://127.0.0.1:39271/mcp"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "secrets:own",
+            "agent:launch",
+            "agent:read",
+            "workspace:read",
+            "notifications:show"
+          ]
+        },
+        {
           "version": "0.3.0",
           "commit": "5b9491d64029d71c73e279f203749c96d8b48d91",
           "contentHash": "b2564d7d86433b904d842cef066bcf5b8d45f218fbcb5be98ac92ba2184acb08",
