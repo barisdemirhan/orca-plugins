@@ -5,7 +5,7 @@
 // secret or the setup code. No dependencies: Node 18 or newer.
 import { spawn } from 'node:child_process'
 import { realpathSync } from 'node:fs'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createServer, connect as tcpConnect } from 'node:net'
 import { homedir } from 'node:os'
 import { extname, join } from 'node:path'
@@ -16,6 +16,8 @@ const PLUGIN_PORT = 39271
 const MCP_URL = `http://127.0.0.1:${PLUGIN_PORT}/mcp`
 const TOOL_NAME = 'fluxer'
 const POLL_MS = Number(process.env.FLUXER_SETUP_POLL_MS) || 2000
+// The plugin writes each setup code here (mode 0600), on the host it runs on.
+const SETUP_CODE_FILE = '.orca/fluxer/setup-code'
 const MANUAL_PROFILE = "Fluxer → User Settings → Developer → Applications → your bot's application → Bot profile"
 
 const HELP = `fluxer-setup: connect a Fluxer bot to an Orca bot
@@ -217,12 +219,29 @@ async function openTunnel(host) {
   throw new SetupError(`The SSH tunnel to ${host} did not open: ${failure.trim().split('\n').pop() || 'no answer'}`)
 }
 
+/** Reads the setup code file over SSH: the code travels on ssh's stdout, never in an argument. */
+function readOverSsh(host) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('ssh', [host, 'cat', SETUP_CODE_FILE], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let text = ''
+    let failure = ''
+    child.stdout.on('data', (chunk) => (text += chunk))
+    child.stderr.on('data', (chunk) => (failure += chunk))
+    child.once('error', reject)
+    child.once('exit', (code) =>
+      code === 0 ? resolve(text) : reject(new SetupError(`Could not read the setup code on ${host}: ${failure.trim().split('\n').pop() || `ssh exited ${code}`}`))
+    )
+  })
+}
+
 class Plugin {
-  constructor(base, key, orca) {
+  constructor(base, key, orca, ssh) {
     this.base = base.replace(/\/+$/, '')
     this.key = key
     this.orca = orca
+    this.ssh = ssh ?? null
     this.code = null
+    this.session = null
   }
 
   async post(path, body) {
@@ -245,15 +264,21 @@ class Plugin {
     } catch {
       // Not JSON; the status says enough.
     }
-    return { status: response.status, json }
+    return { status: response.status, json, session: response.headers.get('fluxer-setup-session') }
   }
 
-  /** A setup code. The plugin returns it in this reply only and never logs it. */
+  /**
+   * A setup code. The plugin writes it to ~/.orca/fluxer/setup-code (0600) on its host and never
+   * sends it over HTTP; this reads the file, locally or over SSH for a remote plugin.
+   */
   async newCode() {
+    this.code = null
+    this.session = null
     for (let tries = 0; tries < 10; tries += 1) {
       const made = await this.post('/setup/code', {})
-      if (made.status === 200 && typeof made.json.code === 'string') {
-        this.code = made.json.code
+      if (made.status === 200) {
+        const text = this.ssh ? await readOverSsh(this.ssh) : await readFile(join(homedir(), SETUP_CODE_FILE), 'utf8')
+        this.code = text.trim()
         return
       }
       if (made.status !== 429) {
@@ -265,12 +290,26 @@ class Plugin {
     throw new SetupError('The plugin keeps refusing a new setup code; is another fluxer-setup running?')
   }
 
+  /**
+   * Runs a setup action. The code works once: its first use returns a setup session, which the
+   * later calls send instead. When the session ends, a new code is made.
+   */
+  async send(action, input) {
+    if (!this.session && !this.code) await this.newCode()
+    const access = this.session ? { session: this.session } : { code: this.code }
+    const answer = await this.post('/setup', { ...access, action, input })
+    if (answer.session) {
+      this.session = answer.session
+      this.code = null
+    }
+    return answer
+  }
+
   async call(action, input) {
-    if (!this.code) await this.newCode()
-    let answer = await this.post('/setup', { code: this.code, action, input })
+    let answer = await this.send(action, input)
     if (answer.status === 401) {
       await this.newCode()
-      answer = await this.post('/setup', { code: this.code, action, input })
+      answer = await this.send(action, input)
     }
     if (answer.status !== 200) {
       throw new SetupError(`${action}: ${answer.json.error ?? `HTTP ${answer.status}`}`)
@@ -324,7 +363,7 @@ async function context(options) {
     throw new SetupError(`No Orca bot named ${options.bot}. Bots here: ${bots.map((entry) => entry.name).join(', ') || 'none'}`)
   }
   const tunnel = options.ssh && !options.setupUrl ? await openTunnel(options.ssh) : null
-  const setup = new Plugin(options.setupUrl ?? tunnel?.url ?? `http://127.0.0.1:${PLUGIN_PORT}`, plugin.pluginKey, orca)
+  const setup = new Plugin(options.setupUrl ?? tunnel?.url ?? `http://127.0.0.1:${PLUGIN_PORT}`, plugin.pluginKey, orca, options.ssh)
   return { orca, plugin, bot, setup, close: () => tunnel?.close() }
 }
 

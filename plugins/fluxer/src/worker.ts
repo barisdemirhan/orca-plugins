@@ -1,7 +1,7 @@
 // The plugin's worker: keeps the Fluxer gateway connection, wakes an agent for mentions, DMs,
 // replies and followed threads, and serves the Fluxer MCP tools on 127.0.0.1.
 import { createHash, randomBytes, randomInt } from 'node:crypto'
-import { readFile, realpath, stat } from 'node:fs/promises'
+import { chmod, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
@@ -63,6 +63,7 @@ const PAIRING_TTL_MS = 10 * 60 * 1000
 const PAIRING_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 const SETUP_TTL_MS = 10 * 60 * 1000
 const SETUP_CODE_COOLDOWN_MS = 5_000
+const SETUP_CODE_FILE = 'setup-code'
 const MAX_SETUP_FAILURES = 5
 const RETRY_MS = 30_000
 const IDENTITY_POLL_MS = 60_000
@@ -116,6 +117,11 @@ export type Runtime = {
   readUpload: (path: string) => Promise<Uint8Array>
   /** Where the Orca bots of this host live (`~/.orca/bots`). */
   orcaBotsDir: string
+  /**
+   * Where the setup code is written (`~/.orca/fluxer`, mode 0700): readable only by the OS user
+   * Orca runs as, unlike the /setup/code reply, which any local process could ask for.
+   */
+  setupDir: string
 }
 
 async function readUpload(path: string): Promise<Uint8Array> {
@@ -145,7 +151,8 @@ function defaultRuntime(): Runtime {
     clock: realClock,
     random: Math.random,
     readUpload,
-    orcaBotsDir: join(homedir(), '.orca', 'bots')
+    orcaBotsDir: join(homedir(), '.orca', 'bots'),
+    setupDir: join(homedir(), '.orca', 'fluxer')
   }
 }
 
@@ -278,6 +285,9 @@ class FluxerPlugin {
   private endpoints: InstanceEndpoints | null = null
   private application: { id: string | null; error: string | null } = { id: null, error: null }
   private setup: { code: string; createdAt: number; expiresAt: number; failures: number } | null = null
+  /** The setup session a used setup code turned into, kept as a hash. */
+  private setupSession: { key: string; expiresAt: number } | null = null
+  private setupExpiryTimer: unknown = null
   private readonly recent = new RecentIds()
   private readonly wakeWindow = new SlidingWindow(WAKES_PER_MINUTE, 60_000)
   private inbox: WakeEvent[] = []
@@ -331,6 +341,8 @@ class FluxerPlugin {
     const names = await this.orca.storage.get(KEY.ownerNames)
     this.ownerNames = typeof names === 'object' && names !== null && !Array.isArray(names) ? (names as Record<string, string>) : {}
     this.scheduleIdentityPoll()
+    // A code file left by a crash is stale: no code in memory matches it.
+    await this.voidSetupCode()
     // Always listening: /setup must work before there is a token, and Orca checks the MCP
     // server's sign-in as soon as the plugin is on. Tools answer "not connected" until then.
     await this.ensureMcp()
@@ -348,6 +360,8 @@ class FluxerPlugin {
     }
     this.identityPollTimer = null
     this.identityRetryTimer = null
+    await this.voidSetupCode()
+    this.setupSession = null
     this.disconnect()
     await this.mcp?.stop()
     this.mcp = null
@@ -1116,7 +1130,8 @@ class FluxerPlugin {
     this.pending.clear()
     this.lastWake = null
     this.pairing = null
-    this.setup = null
+    await this.voidSetupCode()
+    this.setupSession = null
     removed.push('identity sync state, followed threads and recent wakes')
     this.orca.log('reset: the plugin forgot its token, secrets, sign-ins and settings')
     this.setConnection('no-token', null)
@@ -1285,38 +1300,108 @@ class FluxerPlugin {
     return outcome
   }
 
+  private setupCodeFile(): string {
+    return join(runtime.setupDir, SETUP_CODE_FILE)
+  }
+
   /**
-   * Makes a setup code and returns it in the reply only, to the shell that asked. It is never
-   * logged: an agent that can read the plugin log must not be able to drive /setup with it.
+   * Makes a setup code and writes it to `<setupDir>/setup-code` (directory 0700, file 0600), so only
+   * the OS user Orca runs as can read it; the reply says where, never what. It is not logged: an
+   * agent that can read the plugin log must not be able to drive /setup with it.
    */
-  private newSetupCode(): HttpAnswer {
+  private async newSetupCode(): Promise<HttpAnswer> {
     const now = runtime.clock.now()
     if (this.setup && now - this.setup.createdAt < SETUP_CODE_COOLDOWN_MS) {
       return { status: 429, json: { error: 'A setup code was just made; ask again in a few seconds' } }
     }
     const code = randomCode()
     const expiresAt = now + SETUP_TTL_MS
+    const dir = runtime.setupDir
+    try {
+      await mkdir(dir, { recursive: true, mode: 0o700 })
+      await chmod(dir, 0o700)
+      // Remove first, so the new file is created with 0600 rather than keeping an old file's mode.
+      await rm(this.setupCodeFile(), { force: true })
+      await writeFile(this.setupCodeFile(), `${code.slice(0, 4)}-${code.slice(4)}\n`, { mode: 0o600, flag: 'wx' })
+    } catch (error) {
+      this.orca.log(`setup: could not write the setup code file: ${describe(error)}`)
+      return { status: 500, json: { error: 'Could not write the setup code file; see the plugin log' } }
+    }
     this.setup = { code, createdAt: now, expiresAt, failures: 0 }
-    this.orca.log('setup: a new setup code was made (valid 10 minutes; it is only in the reply)')
-    return { status: 200, json: { ok: true, code: `${code.slice(0, 4)}-${code.slice(4)}`, expiresAt } }
+    if (this.setupExpiryTimer !== null) runtime.timers.clearTimeout(this.setupExpiryTimer)
+    this.setupExpiryTimer = runtime.timers.setTimeout(() => {
+      this.setupExpiryTimer = null
+      if (this.setup?.code === code) {
+        void this.voidSetupCode()
+      }
+    }, SETUP_TTL_MS)
+    this.orca.log(`setup: a new setup code was written to ${this.setupCodeFile()} (one use, valid 10 minutes)`)
+    return { status: 200, json: { ok: true, file: this.setupCodeFile(), expiresAt } }
+  }
+
+  /** Forgets the setup code and deletes its file. */
+  private async voidSetupCode(): Promise<void> {
+    this.setup = null
+    if (this.setupExpiryTimer !== null) {
+      runtime.timers.clearTimeout(this.setupExpiryTimer)
+      this.setupExpiryTimer = null
+    }
+    try {
+      await rm(this.setupCodeFile(), { force: true })
+    } catch (error) {
+      this.orca.log(`setup: could not delete the setup code file: ${describe(error)}`)
+    }
+  }
+
+  /**
+   * Who may run a /setup action: the holder of the setup code, once, or of the setup session that
+   * use returned. The code is single use: its first good use deletes it and its file and answers
+   * with a session (header `fluxer-setup-session`) that lasts while it is used at least every
+   * 10 minutes. Null when the request may go on; otherwise the refusal.
+   */
+  private async checkSetupAccess(request: Record<string, unknown>): Promise<{ refused: HttpAnswer } | { session: string | null }> {
+    const now = runtime.clock.now()
+    const sentSession = typeof request.session === 'string' ? request.session : ''
+    if (sentSession !== '') {
+      const held = this.setupSession
+      if (held && held.expiresAt >= now && safeEqual(grantKey(sentSession), held.key)) {
+        held.expiresAt = now + SETUP_TTL_MS
+        return { session: null }
+      }
+      return { refused: { status: 401, json: { error: 'The setup session has ended. Make a new setup code with POST /setup/code.' } } }
+    }
+    const setup = this.setup
+    if (!setup || setup.expiresAt < now) {
+      if (setup) await this.voidSetupCode()
+      return { refused: { status: 401, json: { error: 'No valid setup code. Make one with POST /setup/code.' } } }
+    }
+    const typed = String(request.code ?? '').replace(/[\s-]/g, '').toUpperCase()
+    if (!safeEqual(typed, setup.code)) {
+      setup.failures += 1
+      if (setup.failures >= MAX_SETUP_FAILURES) {
+        await this.voidSetupCode()
+        this.orca.log('setup: too many wrong codes; the setup code is void')
+      }
+      return { refused: { status: 401, json: { error: 'Wrong setup code' } } }
+    }
+    await this.voidSetupCode()
+    const session = randomBytes(24).toString('base64url')
+    this.setupSession = { key: grantKey(session), expiresAt: now + SETUP_TTL_MS }
+    return { session }
   }
 
   private async runSetup(body: unknown): Promise<HttpAnswer> {
     const request = (typeof body === 'object' && body !== null ? body : {}) as Record<string, unknown>
-    const setup = this.setup
-    const typed = String(request.code ?? '').replace(/[\s-]/g, '').toUpperCase()
-    if (!setup || setup.expiresAt < runtime.clock.now()) {
-      return { status: 401, json: { error: 'No valid setup code. Make one with POST /setup/code.' } }
+    const access = await this.checkSetupAccess(request)
+    if ('refused' in access) {
+      return access.refused
     }
-    if (!safeEqual(typed, setup.code)) {
-      setup.failures += 1
-      if (setup.failures >= MAX_SETUP_FAILURES) {
-        this.setup = null
-        this.orca.log('setup: too many wrong codes; the setup code is void')
-      }
-      return { status: 401, json: { error: 'Wrong setup code' } }
-    }
-    setup.failures = 0
+    const headers = access.session ? { 'fluxer-setup-session': access.session } : undefined
+    const answer = await this.runSetupAction(request)
+    return headers ? { ...answer, headers } : answer
+  }
+
+  private async runSetupAction(request: Record<string, unknown>): Promise<HttpAnswer> {
     const action = String(request.action ?? '')
     const actions = this.actions()
     if (!(action in actions)) {

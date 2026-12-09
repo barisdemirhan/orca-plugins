@@ -87,6 +87,19 @@ if (command.startsWith('bot tools connect')) {
 }
 `
 
+/**
+ * The fake `ssh`: records its arguments and runs only `cat <file>` against $HOME, the way the real
+ * one reads the setup code on the remote host. A tunnel (-N -L) is never asked for here.
+ */
+const FAKE_SSH = `#!/usr/bin/env node
+const fs = require('node:fs')
+const path = require('node:path')
+const args = process.argv.slice(2)
+fs.appendFileSync(process.env.FAKE_SSH_LOG, JSON.stringify(args) + '\\n')
+if (args[1] !== 'cat' || args.length !== 3) { process.stderr.write('fake ssh: only cat'); process.exit(2) }
+process.stdout.write(fs.readFileSync(path.join(process.env.HOME, args[2]), 'utf8'))
+`
+
 type Run = { code: number | null; stdout: string; stderr: string }
 
 let mounted: TestWorker | null = null
@@ -117,6 +130,10 @@ async function world() {
   await writeFile(join(bots, 'hoshi', 'avatar.png'), PNG)
   await writeFile(join(bin, 'orca'), FAKE_ORCA)
   await chmod(join(bin, 'orca'), 0o755)
+  await writeFile(join(bin, 'ssh'), FAKE_SSH)
+  await chmod(join(bin, 'ssh'), 0o755)
+  const sshLog = join(dir, 'ssh-calls.jsonl')
+  await writeFile(sshLog, '')
   const stateFile = join(dir, 'orca-state.json')
   await writeFile(stateFile, JSON.stringify({ calls: [], automations: [], tools: [], signedIn: false, failOn: null }))
 
@@ -162,7 +179,9 @@ async function world() {
       return socket
     },
     random: () => 0.5,
-    orcaBotsDir: bots
+    orcaBotsDir: bots,
+    // The script runs with HOME=home, so it finds the code where the worker writes it.
+    setupDir: join(home, '.orca', 'fluxer')
   })
   const host = mockHost({
     storage: {},
@@ -195,6 +214,7 @@ async function world() {
           HOME: home,
           FAKE_ORCA_STATE: stateFile,
           FAKE_ORCA_MCP: base,
+          FAKE_SSH_LOG: sshLog,
           FLUXER_SETUP_POLL_MS: '20',
           ...env
         },
@@ -247,14 +267,16 @@ async function world() {
       'command output': output,
       'plugin log': w.logs.join('\n'),
       'orca arguments': JSON.stringify((await orcaState()).calls),
+      'ssh arguments': await readFile(sshLog, 'utf8'),
       'agent prompts': webhookBodies.join('\n')
     }
     for (const [source, text] of Object.entries(sources)) {
       for (const value of [TOKEN, SECRET, SECRET.slice(6), WEBHOOK, 'e2e-webhook-path']) {
         assert.equal(text.includes(value), false, `${source} carries a secret value (${value.slice(0, 6)}…)`)
       }
-      for (const [code] of text.matchAll(/\b[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}\b/g)) {
-        assert.ok(ownerCodes.has(code), `${source} carries a setup code`)
+      for (const [code] of text.matchAll(/\b[A-HJ-NP-Z2-9]{4}-?[A-HJ-NP-Z2-9]{4}\b/g)) {
+        const dashed = code.includes('-') ? code : `${code.slice(0, 4)}-${code.slice(4)}`
+        assert.ok(ownerCodes.has(dashed), `${source} carries a setup code`)
       }
     }
     assert.equal(w.logs.some((line) => /setup code: /i.test(line)), false, 'the plugin log names a setup code')
@@ -266,7 +288,13 @@ async function world() {
     }
   }
 
-  return { w, home, setup, orcaState, setOrca, dmFromOwner, assertNoLeaks, webhookBodies }
+  const sshCalls = async () =>
+    (await readFile(sshLog, 'utf8'))
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as string[])
+
+  return { w, home, setup, orcaState, setOrca, dmFromOwner, assertNoLeaks, webhookBodies, sshCalls, sockets }
 }
 
 const SECRETS = { FLUXER_BOT_TOKEN: TOKEN, FLUXER_WEBHOOK_URL: WEBHOOK, FLUXER_WEBHOOK_SECRET: SECRET }
@@ -370,6 +398,22 @@ describe('fluxer-setup end to end', () => {
     assert.equal(reset.stdout.includes('"fluxer" tool and its sign-in'), false)
     assert.match(reset.stderr + reset.stdout, /kept Hoshi's "fluxer" tool: it points at https:\/\/elsewhere\.example\.test\/mcp/)
     assert.equal((await e2e.orcaState()).calls.some((call) => call.join(' ').startsWith('bot tools rm')), false)
+    await e2e.assertNoLeaks()
+  })
+
+  test('a remote plugin: the setup code is read over ssh with cat, never in an argument or the output', async () => {
+    const e2e = await world()
+    const run = await e2e.setup(['--bot', 'Hoshi', '--server', SERVER, '--environment', 'pd', '--ssh', 'pd-host', '--no-wait'], SECRETS)
+    assert.equal(run.code, 0, run.stderr)
+    const calls = await e2e.sshCalls()
+    assert.ok(calls.length >= 1, 'the code was not read over ssh')
+    for (const call of calls) {
+      assert.deepEqual(call, ['pd-host', 'cat', '.orca/fluxer/setup-code'])
+    }
+    // Used once, the code file is gone: the session the first use returned carries the rest.
+    await assert.rejects(readFile(join(e2e.home, '.orca', 'fluxer', 'setup-code')))
+    // The orca CLI got the environment, and no argument anywhere holds a setup code.
+    assert.ok((await e2e.orcaState()).calls.some((call) => call.includes('pd')))
     await e2e.assertNoLeaks()
   })
 

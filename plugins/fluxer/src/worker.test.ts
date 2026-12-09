@@ -1,7 +1,7 @@
 import { createHash, createHmac } from 'node:crypto'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, assert, describe, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { SocketLike, Timers } from './fluxer/gateway'
 import type { FetchLike } from './fluxer/instance'
@@ -44,6 +44,8 @@ let routes: ((url: URL, method: string, body: string | undefined) => Response | 
 let botsDir = '/nonexistent/orca-bots'
 /** Every timer the worker set, so a test can fire one by hand. */
 let scheduled: { fn: () => void; ms: number }[] = []
+/** Where the worker writes its setup code: a fresh temp folder per test, never the real ~/.orca. */
+let setupDir = ''
 /** Moves the worker's clock forward, for expiry tests. */
 let skew = 0
 
@@ -105,7 +107,8 @@ function fakeNetwork() {
     // Sleeping moves the clock, so the REST limiter's waits end the way they do for real.
     clock: { now: () => NOW + slept + skew, sleep: async (ms) => void (slept += Math.max(1, ms)) },
     random: () => 0.5,
-    orcaBotsDir: botsDir
+    orcaBotsDir: botsDir,
+    setupDir
   })
   return { requests, sockets }
 }
@@ -143,7 +146,10 @@ const reactions = (requests: Request[]): string[] =>
 
 let mounted: TestWorker | null = null
 
-async function start(options: { config?: Record<string, unknown>; token?: string; secret?: string } = {}) {
+async function start(options: { config?: Record<string, unknown>; token?: string; secret?: string; keepSetupDir?: boolean } = {}) {
+  if (!options.keepSetupDir || setupDir === '') {
+    setupDir = join(await mkdtemp(join(tmpdir(), 'fluxer-setupdir-')), 'fluxer')
+  }
   const network = fakeNetwork()
   const secrets: Record<string, string> = {}
   if (options.token) secrets.botToken = options.token
@@ -173,6 +179,10 @@ afterEach(async () => {
     await rm(botsDir, { recursive: true, force: true })
   }
   botsDir = '/nonexistent/orca-bots'
+  if (setupDir.startsWith(tmpdir())) {
+    await rm(dirname(setupDir), { recursive: true, force: true })
+  }
+  setupDir = ''
 })
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4])
@@ -318,8 +328,8 @@ describe('identity sync', () => {
     await hoshiOnDisk()
     guildRoutes()
     const { worker: w } = await start({ token: 'test-token', config: { orcaBot: 'hoshi' } })
-    const code = await setupCode(w)
-    const answer = await post(w, '/setup', { code, action: 'identity.avatar' })
+    const code = await setupSession(w)
+    const answer = await post(w, '/setup', { session: code, action: 'identity.avatar' })
     assert.equal(answer.status, 200)
     assert.equal(answer.json.fileName, 'Hoshi-fluxer-avatar.png')
     assert.equal(answer.json.dataUri, `data:image/png;base64,${PNG.toString('base64')}`)
@@ -502,7 +512,7 @@ async function post(
   path: string,
   body: unknown,
   headers: Record<string, string> = {}
-): Promise<{ status: number; text: string; json: Record<string, unknown> }> {
+): Promise<{ status: number; text: string; json: Record<string, unknown>; headers: Headers }> {
   const base = new URL((await w.request('state.get')).mcp.url).origin
   const response = await fetch(`${base}${path}`, {
     method: 'POST',
@@ -516,18 +526,33 @@ async function post(
   } catch {
     // Not JSON; callers look at the status.
   }
-  return { status: response.status, text, json }
+  return { status: response.status, text, json, headers: response.headers }
 }
 
-/** Makes a setup code; it comes back in the reply only, never in the plugin log. */
+/**
+ * Makes a setup code and reads it from the file the worker wrote: the reply never carries it, and
+ * the plugin log never names it.
+ */
 async function setupCode(w: TestWorker): Promise<string> {
   const made = await post(w, '/setup/code', {})
   assert.equal(made.status, 200)
-  const code = made.json.code as string
+  const code = (await readFile(join(setupDir, 'setup-code'), 'utf8')).trim()
   assert.match(code, /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/)
-  const logged = w.logs.join('\n')
-  assert.equal(logged.includes(code) || logged.includes(code.replace('-', '')), false, 'the setup code reached the plugin log')
+  for (const form of [code, code.replace('-', '')]) {
+    assert.equal(made.text.includes(form), false, 'the /setup/code reply carries the code')
+    assert.equal(w.logs.join('\n').includes(form), false, 'the setup code reached the plugin log')
+  }
   return code
+}
+
+/** Uses a fresh setup code once and returns the setup session its first use gave back. */
+async function setupSession(w: TestWorker): Promise<string> {
+  const code = await setupCode(w)
+  const first = await post(w, '/setup', { code, action: 'state.get' })
+  assert.equal(first.status, 200)
+  const session = first.headers.get('fluxer-setup-session')
+  assert.ok(session, 'the first use of a setup code gave no session')
+  return session
 }
 
 describe('headless setup', () => {
@@ -563,8 +588,8 @@ describe('headless setup', () => {
 
   test('a shell sets server, trigger, token and signing secret; secrets reach only plugin secrets, never the log or an answer', async () => {
     const { worker: w, sockets } = await start({ config: {} })
-    const code = await setupCode(w)
-    const run = (action: string, input?: unknown) => post(w, '/setup', { code, action, input })
+    const code = await setupSession(w)
+    const run = (action: string, input?: unknown) => post(w, '/setup', { session: code, action, input })
 
     const config = await run('config.save', { serverUrl: SERVER, trigger: 'webhook', webhookUrl: WEBHOOK })
     assert.equal(config.status, 200)
@@ -609,17 +634,17 @@ describe('headless setup', () => {
 
   test('token.clear keeps the setup and MCP server listening', async () => {
     const { worker: w } = await start({ token: FAKE_TOKEN })
-    const code = await setupCode(w)
-    const cleared = await post(w, '/setup', { code, action: 'token.clear' })
+    const code = await setupSession(w)
+    const cleared = await post(w, '/setup', { session: code, action: 'token.clear' })
     assert.equal(cleared.status, 200)
     assert.equal(cleared.json.hasToken, false)
     assert.equal((cleared.json.mcp as { listening: boolean }).listening, true)
-    assert.equal((await post(w, '/setup', { code, action: 'state.get' })).status, 200)
+    assert.equal((await post(w, '/setup', { session: code, action: 'state.get' })).status, 200)
   })
 
   test('oauth.approve signs Orca in from a shell: the returned address carries a code that buys a working bearer token', async () => {
     const { worker: w } = await start()
-    const setup = await setupCode(w)
+    const setup = await setupSession(w)
     const base = new URL((await w.request('state.get')).mcp.url).origin
     const redirectUri = 'http://127.0.0.1:47123/callback'
     const registered = await post(w, '/oauth/register', { redirect_uris: [redirectUri], client_name: 'Orca' })
@@ -642,14 +667,14 @@ describe('headless setup', () => {
     }
 
     const wrong = await post(w, '/setup', {
-      code: setup,
+      session: setup,
       action: 'oauth.approve',
       input: { authorizationUrl: authorize.toString().replace(clientId, 'fluxer-unknown') }
     })
     assert.equal(wrong.status, 400)
 
     const approved = await post(w, '/setup', {
-      code: setup,
+      session: setup,
       action: 'oauth.approve',
       input: { authorizationUrl: authorize.toString() }
     })
@@ -686,7 +711,7 @@ describe('headless setup', () => {
 
 /** Signs in to the MCP server the way Orca does after oauth.approve; returns a bearer token. */
 async function mcpBearer(w: TestWorker, setup?: string): Promise<string> {
-  setup ??= await setupCode(w)
+  setup ??= await setupSession(w)
   const base = new URL((await w.request('state.get')).mcp.url).origin
   const redirectUri = 'http://127.0.0.1:47123/callback'
   const registered = await post(w, '/oauth/register', { redirect_uris: [redirectUri], client_name: 'Orca' })
@@ -704,7 +729,7 @@ async function mcpBearer(w: TestWorker, setup?: string): Promise<string> {
   })) {
     authorize.searchParams.set(name, value)
   }
-  const approved = await post(w, '/setup', { code: setup, action: 'oauth.approve', input: { authorizationUrl: authorize.toString() } })
+  const approved = await post(w, '/setup', { session: setup, action: 'oauth.approve', input: { authorizationUrl: authorize.toString() } })
   const code = new URL(approved.json.redirect as string).searchParams.get('code')!
   const token = await fetch(`${base}/oauth/token`, {
     method: 'POST',
@@ -794,8 +819,8 @@ describe('owner pairing', () => {
     const started = await start({ token: FAKE_TOKEN, config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude' } })
     await until(() => started.sockets.length === 1, 'the gateway socket')
     handshake(started.sockets[0]!)
-    const setup = await setupCode(started.worker)
-    const claim = await post(started.worker, '/setup', { code: setup, action: 'owner.claim' })
+    const setup = await setupSession(started.worker)
+    const claim = await post(started.worker, '/setup', { session: setup, action: 'owner.claim' })
     assert.equal(claim.status, 200)
     const code = claim.json.code as string
     assert.match(code, /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/)
@@ -828,7 +853,7 @@ describe('owner pairing', () => {
     assert.match(prompts(w)[0]!, /"admin_grant": "/)
     assert.equal((await w.request('state.get')).config.ownerUsers.length, 1)
 
-    const status = await post(w, '/setup', { code: setup, action: 'owner.status' })
+    const status = await post(w, '/setup', { session: setup, action: 'owner.status' })
     assert.deepEqual((status.json.users as unknown[])[0], { id: '7', name: 'user7' })
     const seenByAgent = [...prompts(w), (await callTool(w, await mcpBearer(w, setup), 'fluxer_find', {})).text].join('\n')
     const recorded = [...w.logs, JSON.stringify(w.host.data().storage), JSON.stringify(w.posts)].join('\n')
@@ -1077,11 +1102,11 @@ describe('reset', () => {
     })
     await until(() => sockets.length === 1, 'the gateway socket')
     handshake(sockets[0]!)
-    const setup = await setupCode(w)
+    const setup = await setupSession(w)
     const bearer = await mcpBearer(w, setup)
     assert.equal((await callTool(w, bearer, 'fluxer_find', {})).status, 200)
 
-    const reset = await post(w, '/setup', { code: setup, action: 'plugin.reset' })
+    const reset = await post(w, '/setup', { session: setup, action: 'plugin.reset' })
     assert.equal(reset.status, 200)
     const removed = reset.json.removed as string[]
     for (const item of ['bot token', 'webhook signing secret', 'MCP sign-ins (1)', 'owners (1)']) {
@@ -1102,23 +1127,91 @@ describe('reset', () => {
 describe('/setup and owners', () => {
   test('/setup config.save cannot add owners or DM users; removing them works; the panel may still add DM users', async () => {
     const { worker: w } = await start({ config: { ownerUsers: ['7'], dmAllowedUsers: ['7', '8'] } })
-    const setup = await setupCode(w)
+    const setup = await setupSession(w)
     for (const input of [{ ownerUsers: ['7', '66'] }, { ownerUsers: ['66'] }, { dmAllowedUsers: ['7', '8', '66'] }]) {
-      const refused = await post(w, '/setup', { code: setup, action: 'config.save', input })
+      const refused = await post(w, '/setup', { session: setup, action: 'config.save', input })
       assert.equal(refused.status, 400, JSON.stringify(input))
       assert.match(String(refused.json.error), /cannot add to (ownerUsers|dmAllowedUsers)/)
     }
     let config = (await w.request('state.get')).config
     assert.deepEqual([config.ownerUsers, config.dmAllowedUsers], [['7'], ['7', '8']])
 
-    const removed = await post(w, '/setup', { code: setup, action: 'config.save', input: { ownerUsers: [], dmAllowedUsers: ['7'] } })
+    const removed = await post(w, '/setup', { session: setup, action: 'config.save', input: { ownerUsers: [], dmAllowedUsers: ['7'] } })
     assert.equal(removed.status, 200)
     config = (await w.request('state.get')).config
     assert.deepEqual([config.ownerUsers, config.dmAllowedUsers], [[], ['7']])
     // Other settings still save over /setup.
-    assert.equal((await post(w, '/setup', { code: setup, action: 'config.save', input: { reactions: false } })).status, 200)
+    assert.equal((await post(w, '/setup', { session: setup, action: 'config.save', input: { reactions: false } })).status, 200)
     // The panel (Orca's own window) is not /setup: a person adds DM users there.
     await w.request('config.save', { dmAllowedUsers: ['7', '9'] })
     assert.deepEqual((await w.request('state.get')).config.dmAllowedUsers, ['7', '9'])
+  })
+})
+
+describe('setup code file', () => {
+  test('/setup/code answers without the code; the code is in a 0600 file in a 0700 folder, used once, then deleted', async () => {
+    const { worker: w } = await start()
+    const made = await post(w, '/setup/code', {})
+    assert.equal(made.status, 200)
+    assert.deepEqual(Object.keys(made.json).sort(), ['expiresAt', 'file', 'ok'])
+    assert.equal(made.json.file, join(setupDir, 'setup-code'))
+    const file = join(setupDir, 'setup-code')
+    const code = (await readFile(file, 'utf8')).trim()
+    assert.match(code, /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/)
+    assert.equal(made.text.includes(code) || made.text.includes(code.replace('-', '')), false)
+    assert.equal((await stat(file)).mode & 0o777, 0o600)
+    assert.equal((await stat(setupDir)).mode & 0o777, 0o700)
+
+    const first = await post(w, '/setup', { code, action: 'state.get' })
+    assert.equal(first.status, 200)
+    const session = first.headers.get('fluxer-setup-session')
+    assert.ok(session)
+    await assert.rejects(stat(file))
+    assert.equal((await post(w, '/setup', { code, action: 'state.get' })).status, 401, 'a used code works again')
+    assert.equal((await post(w, '/setup', { session, action: 'state.get' })).status, 200)
+    assert.equal((await post(w, '/setup', { session: 'made-up', action: 'state.get' })).status, 401)
+  })
+
+  test('an expired code is refused and its file deleted; so is a session left unused for 10 minutes', async () => {
+    const { worker: w } = await start()
+    const file = join(setupDir, 'setup-code')
+    assert.equal((await post(w, '/setup/code', {})).status, 200)
+    const code = (await readFile(file, 'utf8')).trim()
+    // The expiry timer deletes the file on time…
+    const expiry = scheduled.filter((timer) => timer.ms === 10 * 60 * 1000)
+    assert.equal(expiry.length, 1)
+    expiry[0]!.fn()
+    for (let tries = 0; tries < 500 && (await stat(file).then(() => true, () => false)); tries += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2))
+    }
+    await assert.rejects(stat(file))
+    assert.equal((await post(w, '/setup', { code, action: 'state.get' })).status, 401)
+
+    // …and a code past its time is refused even if the timer has not run.
+    skew = 0
+    const session = await setupSession(w)
+    skew = 10 * 60 * 1000 + 1
+    assert.equal((await post(w, '/setup', { session, action: 'state.get' })).status, 401)
+  })
+
+  test('deactivate and reset delete a waiting code file; a stale file from a crash is removed at start', async () => {
+    const { worker: w } = await start()
+    const file = join(setupDir, 'setup-code')
+    assert.equal((await post(w, '/setup/code', {})).status, 200)
+    await w.deactivate()
+    mounted = null
+    await assert.rejects(stat(file))
+
+    await writeFile(file, 'STAL-ECOD\n', { mode: 0o600 })
+    const again = await start({ keepSetupDir: true })
+    await assert.rejects(stat(file))
+    const session = await setupSession(again.worker)
+    // A waiting code holds off a new one for a few seconds.
+    assert.equal((await post(again.worker, '/setup/code', {})).status, 200)
+    assert.equal((await post(again.worker, '/setup/code', {})).status, 429)
+    skew = 6_000
+    assert.equal((await post(again.worker, '/setup/code', {})).status, 200)
+    assert.equal((await post(again.worker, '/setup', { session, action: 'plugin.reset' })).status, 200)
+    await assert.rejects(stat(file))
   })
 })

@@ -35,9 +35,12 @@ export type McpServerOptions = {
   createOAuth: (issuer: string, resource: string) => OAuthServer
   serverInfo: { name: string; version: string }
   log: (message: string) => void
-  /** Headless setup: `POST /setup/code` makes a code, `POST /setup` runs an action with it. */
+  /**
+   * Headless setup: `POST /setup/code` writes a code to a file only the OS user can read, and
+   * `POST /setup` runs an action with it (then with the session its first use returns).
+   */
   setup?: {
-    newCode(): HttpAnswer
+    newCode(): Promise<HttpAnswer>
     run(body: unknown): Promise<HttpAnswer>
   }
 }
@@ -198,7 +201,7 @@ export class McpHttpServer {
       return
     }
     const body = parseJson(await readBody(request, MAX_OAUTH_BODY))
-    send(response, path === '/setup/code' ? setup.newCode() : await setup.run(body))
+    send(response, path === '/setup/code' ? await setup.newCode() : await setup.run(body))
   }
 
   private async handleRpc(request: IncomingMessage, response: ServerResponse): Promise<void> {
