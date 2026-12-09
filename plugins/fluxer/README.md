@@ -64,6 +64,8 @@ Hepsi `--environment <ad> --ssh <sunucu>` alır. `--setup-url` eklentinin kurulu
 
 Baştan kurmak için önce `fluxer-setup reset`, sonra `fluxer-setup` çalıştırın; sahipler de silindiği için yeni kurulum yeniden ilk sahibi eşleştirir.
 
+**Sıra önemlidir: önce `reset`, sonra botu silin ya da yeniden açın.** Otomasyon ve `fluxer` aracı Orca botuna bağlıdır; reset bunları botun kimliğiyle bulur. Bot önce silinirse `fluxer-setup reset --bot Hoshi` yine çalışır, ama yalnız eklentinin kendi durumunu temizler: bot token'ı, imza sırrı, MCP oturumları, sahipler, DM ve kanal listeleri, bekleyen kodlar, kimlik ve konu durumu. Botun aracı ve oturumu botla birlikte gittiği için bulunamaz, silinmez; `Fluxer · Hoshi` adlı bir otomasyon Orca'da kalmışsa komut bunu uyarıyla söyler ve silmez, Automations'tan elle kaldırın.
+
 Orca botuna, Fluxer uygulamasına ve eklentinin kendisine dokunmaz. Onları silmek isterseniz:
 
 - Orca botu: Orca'da bot → Bot settings → Delete bot.
@@ -139,6 +141,7 @@ Ajan araçları: `fluxer_find`, `fluxer_read`, `fluxer_post` (konu açma, 4000 k
 | Belirti | Çözüm |
 | --- | --- |
 | `The Fluxer plugin does not answer at …` | Eklenti kurulu ve açık mı: `orca plugin list`. Kapalıysa `orca plugin enable barisdemirhan.fluxer`. Eklenti uzak sunucudaysa `--environment` ile `--ssh` verin. |
+| `The SSH tunnel to <sunucu> ended early (exit N): …` | Tünelin `ssh` süreci erken kapandı; `ssh <sunucu>` elle açılıyor mu bakın. Mesajın sonundaki metin ssh'ın kendi hata satırıdır. Tünel, `ControlMaster` açık olsa bile kendi bağlantısını kurar (`ControlMaster=no`, `ControlPath=none`). |
 | `The plugin runs on <ad>; … Pass --ssh <host>` | Uzak sunucu için tünel gerekir: `--ssh <sunucu>` ekleyin ya da komutu o sunucuda çalıştırın. |
 | `no OS keyring` | Sunucuda anahtar deposu yok. Linux'ta Secret Service (örneğin `gnome-keyring`) kurun. |
 | `Fluxer did not connect: …` | Token yanlış ya da sunucu adresi hatalı. Komutu yeniden çalıştırın; yeni token'ı ister. `--server` adresini kontrol edin. |

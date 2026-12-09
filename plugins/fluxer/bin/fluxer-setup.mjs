@@ -4,6 +4,7 @@
 // prints, logs or passes on the command line the bot token, the webhook address, the signing
 // secret or the setup code. No dependencies: Node 18 or newer.
 import { spawn } from 'node:child_process'
+import { request as httpRequest } from 'node:http'
 import { realpathSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createServer, connect as tcpConnect } from 'node:net'
@@ -14,6 +15,8 @@ import { fileURLToPath } from 'node:url'
 
 const PLUGIN_PORT = 39271
 const MCP_URL = `http://127.0.0.1:${PLUGIN_PORT}/mcp`
+// The plugin's port on its own host, for the tunnel and for the Host header (tests point it elsewhere).
+const REMOTE_PORT = Number(process.env.FLUXER_SETUP_REMOTE_PORT) || PLUGIN_PORT
 const TOOL_NAME = 'fluxer'
 const POLL_MS = Number(process.env.FLUXER_SETUP_POLL_MS) || 2000
 // The plugin writes each setup code here (mode 0600), on the host it runs on.
@@ -31,7 +34,8 @@ Usage:
   fluxer-setup status    --bot <Orca bot> [options]   what is set up and what is missing
   fluxer-setup owner     --bot <Orca bot> [options]   pair the first owner (owner status: show owners)
   fluxer-setup identity  --bot <Orca bot> [options]   apply the Orca bot's name and avatar again
-  fluxer-setup reset     --bot <Orca bot> [options]   remove everything this setup added
+  fluxer-setup reset     --bot <Orca bot> [options]   remove everything this setup added (run it before deleting the bot;
+                                                      after that it still clears the plugin's own state)
 
 Options:
   --environment <name>  the paired Orca server the plugin runs on (as for orca --environment)
@@ -212,14 +216,27 @@ async function freePort() {
   })
 }
 
+/** The last lines of ssh's own message, on one line and short; ssh never prints a secret of ours. */
+const sshMessage = (text) =>
+  text.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim().split('\n').slice(-3).join(' / ').slice(0, 300)
+
+/**
+ * Opens an SSH tunnel to the plugin's loopback port on `host`. The tunnel's ssh makes its own
+ * connection: next to an open ControlMaster (ControlMaster auto, as many ~/.ssh/config files have)
+ * a plain `ssh -N -L` would only hand the forwarding to the master and exit 0 at once, leaving the
+ * forwarding behind in the master and nothing for us to talk to.
+ */
 async function openTunnel(host) {
   const port = await freePort()
-  const child = spawn('ssh', ['-N', '-o', 'ExitOnForwardFailure=yes', '-L', `${port}:127.0.0.1:${PLUGIN_PORT}`, host], {
-    stdio: ['ignore', 'ignore', 'pipe']
-  })
+  const child = spawn(
+    'ssh',
+    ['-N', '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'ExitOnForwardFailure=yes', '-L', `${port}:127.0.0.1:${REMOTE_PORT}`, host],
+    { stdio: ['ignore', 'ignore', 'pipe'] }
+  )
   let failure = ''
   child.stderr.on('data', (chunk) => (failure += chunk))
-  const exited = new Promise((resolve) => child.once('exit', resolve))
+  child.once('error', () => {})
+  const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })))
   for (let tries = 0; tries < 60; tries += 1) {
     const open = await new Promise((resolve) => {
       const socket = tcpConnect(port, '127.0.0.1')
@@ -229,11 +246,16 @@ async function openTunnel(host) {
     if (open) {
       return { url: `http://127.0.0.1:${port}`, close: () => child.kill() }
     }
-    const ended = await Promise.race([exited.then(() => true), new Promise((resolve) => setTimeout(() => resolve(false), 250))])
-    if (ended) break
+    const ended = await Promise.race([exited, new Promise((resolve) => setTimeout(() => resolve(null), 250))])
+    if (ended) {
+      const how = ended.signal ? `signal ${ended.signal}` : `exit ${ended.code}`
+      const said = sshMessage(failure)
+      throw new SetupError(`The SSH tunnel to ${host} ended early (${how})${said ? `: ${said}` : ''}`)
+    }
   }
   child.kill()
-  throw new SetupError(`The SSH tunnel to ${host} did not open: ${failure.trim().split('\n').pop() || 'no answer'}`)
+  const said = sshMessage(failure)
+  throw new SetupError(`The SSH tunnel to ${host} did not open in 15 seconds${said ? `: ${said}` : ''}`)
 }
 
 /** Reads the setup code file over SSH: the code travels on ssh's stdout, never in an argument. */
@@ -251,9 +273,33 @@ function readOverSsh(host) {
   })
 }
 
+/**
+ * POSTs JSON with node:http, so the Host header can be set. The plugin accepts only its own
+ * loopback address as Host (DNS rebinding guard); through a tunnel the request must still say
+ * 127.0.0.1:<the plugin's port>, not the tunnel's local port. fetch cannot set Host.
+ */
+function postJson(url, body, hostHeader) {
+  return new Promise((resolve, reject) => {
+    const payload = Buffer.from(JSON.stringify(body))
+    const headers = { 'content-type': 'application/json', 'content-length': payload.length }
+    if (hostHeader) headers.host = hostHeader
+    const request = httpRequest(url, { method: 'POST', headers, timeout: 30_000 }, (response) => {
+      let text = ''
+      response.setEncoding('utf8')
+      response.on('data', (chunk) => (text += chunk))
+      response.on('end', () => resolve({ status: response.statusCode ?? 0, text, session: response.headers['fluxer-setup-session'] ?? null }))
+      response.on('error', reject)
+    })
+    request.on('timeout', () => request.destroy(new Error('timeout')))
+    request.on('error', reject)
+    request.end(payload)
+  })
+}
+
 class Plugin {
-  constructor(base, key, orca, ssh) {
+  constructor(base, key, orca, ssh, hostHeader) {
     this.base = base.replace(/\/+$/, '')
+    this.hostHeader = hostHeader ?? null
     this.key = key
     this.orca = orca
     this.ssh = ssh ?? null
@@ -262,26 +308,21 @@ class Plugin {
   }
 
   async post(path, body) {
-    let response
+    let reply
     try {
-      response = await fetch(`${this.base}${path}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body)
-      })
+      reply = await postJson(`${this.base}${path}`, body, this.hostHeader)
     } catch {
       throw new SetupError(
         `The Fluxer plugin does not answer at ${this.base}. Is it installed and enabled? For a plugin on another server pass --environment and --ssh.`
       )
     }
-    const text = await response.text()
     let json = {}
     try {
-      json = JSON.parse(text)
+      json = JSON.parse(reply.text)
     } catch {
       // Not JSON; the status says enough.
     }
-    return { status: response.status, json, session: response.headers.get('fluxer-setup-session') }
+    return { status: reply.status, json, session: reply.session }
   }
 
   /**
@@ -348,7 +389,7 @@ async function waitFor(read, ready, { tries = 30, ms = 500 } = {}) {
 
 // ---- context ----
 
-async function context(options) {
+async function context(options, { allowMissingBot = false } = {}) {
   if (!options.bot) {
     throw new SetupError('Name the Orca bot: --bot <name>. See fluxer-setup --help')
   }
@@ -375,12 +416,14 @@ async function context(options) {
     throw new SetupError(`The Fluxer plugin is disabled. Enable it: orca plugin enable ${plugin.pluginKey}`)
   }
   const bots = (await orca(['bot', 'list']))?.bots ?? []
-  const bot = bots.find((entry) => entry.name?.toLowerCase() === options.bot.toLowerCase())
-  if (!bot) {
+  const found = bots.find((entry) => entry.name?.toLowerCase() === options.bot.toLowerCase())
+  if (!found && !allowMissingBot) {
     throw new SetupError(`No Orca bot named ${options.bot}. Bots here: ${bots.map((entry) => entry.name).join(', ') || 'none'}`)
   }
+  // A bot that is gone (reset only) has a name and no id: the plugin's own state can still be cleared.
+  const bot = found ?? { id: null, name: options.bot, gone: true }
   const tunnel = options.ssh && !options.setupUrl ? await openTunnel(options.ssh) : null
-  const setup = new Plugin(options.setupUrl ?? tunnel?.url ?? `http://127.0.0.1:${PLUGIN_PORT}`, plugin.pluginKey, orca, options.ssh)
+  const setup = new Plugin(options.setupUrl ?? tunnel?.url ?? `http://127.0.0.1:${PLUGIN_PORT}`, plugin.pluginKey, orca, options.ssh, tunnel ? `127.0.0.1:${REMOTE_PORT}` : null)
   return { orca, plugin, bot, setup, close: () => tunnel?.close() }
 }
 
@@ -487,6 +530,8 @@ async function signIn(ctx, options) {
   }
   const { redirect } = await ctx.setup.call('oauth.approve', { authorizationUrl: page })
   // A local Orca waits for the browser to land on its callback; a paired server waits for the pasted address.
+  // The redirect is Orca's own callback (its registered redirect_uri), never the plugin's address, so it
+  // needs no tunnel: a paired server gets it pasted, and its Orca reaches the plugin on its own loopback.
   if (!options.environment) {
     await fetch(redirect).catch(() => {})
   }
@@ -679,24 +724,34 @@ async function install(ctx, options) {
 
 async function reset(ctx, options) {
   const removed = []
-  for (const automation of await findAutomations(ctx.orca, ctx.bot)) {
-    await ctx.orca(['automations', 'remove', automation.id])
-    removed.push(`automation "${automation.name}"`)
-  }
-  const tool = await ownTool(ctx.orca, ctx.bot)
-  if (tool.ours) {
-    await ctx.orca(['bot', 'tools', 'rm', TOOL_NAME, '--bot', ctx.bot.name])
-    removed.push(`${ctx.bot.name}'s "${TOOL_NAME}" tool and its sign-in`)
-  } else if (tool.entry) {
-    warn(`kept ${ctx.bot.name}'s "${TOOL_NAME}" tool: it points at ${toolUrl(tool.entry) ?? 'an unknown address'}, not this plugin (${MCP_URL})`)
+  if (ctx.bot.gone) {
+    // The automation and the "fluxer" tool belonged to the bot; without it they cannot be found by
+    // its id, and nothing is guessed or deleted here. Only the plugin's own state is cleared.
+    warn(`No Orca bot named ${ctx.bot.name} any more: its "fluxer" tool and sign-in went with it. Clearing only what the plugin keeps.`)
+    const left = (await ctx.orca(['automations', 'list'], { quiet: true }))?.automations?.filter((automation) => automation.name === automationName(ctx.bot)) ?? []
+    if (left.length > 0) {
+      warn(`${left.length} automation named "${automationName(ctx.bot)}" is still in Orca; remove it by hand (Automations in Orca).`)
+    }
+  } else {
+    for (const automation of await findAutomations(ctx.orca, ctx.bot)) {
+      await ctx.orca(['automations', 'remove', automation.id])
+      removed.push(`automation "${automation.name}"`)
+    }
+    const tool = await ownTool(ctx.orca, ctx.bot)
+    if (tool.ours) {
+      await ctx.orca(['bot', 'tools', 'rm', TOOL_NAME, '--bot', ctx.bot.name])
+      removed.push(`${ctx.bot.name}'s "${TOOL_NAME}" tool and its sign-in`)
+    } else if (tool.entry) {
+      warn(`kept ${ctx.bot.name}'s "${TOOL_NAME}" tool: it points at ${toolUrl(tool.entry) ?? 'an unknown address'}, not this plugin (${MCP_URL})`)
+    }
   }
   const report = await ctx.setup.call('plugin.reset')
   removed.push(...report.removed.map((item) => `plugin: ${item}`))
   out(`Removed for ${ctx.bot.name}${options.environment ? ` on ${options.environment}` : ''}:`)
   for (const item of removed) out(`  - ${item}`)
   out('')
-  out('Kept: the Orca bot and the Fluxer application.')
-  out(`  To delete the Orca bot: in Orca open ${ctx.bot.name} → Bot settings → Delete bot.`)
+  out(ctx.bot.gone ? 'Kept: the Fluxer application.' : 'Kept: the Orca bot and the Fluxer application.')
+  if (!ctx.bot.gone) out(`  To delete the Orca bot: in Orca open ${ctx.bot.name} → Bot settings → Delete bot. Run reset first: it needs the bot to remove its automation and tool.`)
   out('  To delete the Fluxer application (and its token): Fluxer → User Settings → Applications → your application → Delete.')
   out('  The Fluxer plugin stays installed; remove it with: orca plugin uninstall ' + ctx.plugin.pluginKey)
 }
@@ -711,7 +766,7 @@ async function main() {
   if (!['install', 'status', 'owner', 'identity', 'reset'].includes(command)) {
     throw new SetupError(`Unknown command ${command}. See fluxer-setup --help`)
   }
-  const ctx = await context(options)
+  const ctx = await context(options, { allowMissingBot: command === 'reset' })
   try {
     if (command === 'install') await install(ctx, options)
     else if (command === 'status') await summary(ctx, options)

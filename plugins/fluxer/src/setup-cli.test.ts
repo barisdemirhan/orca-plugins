@@ -50,8 +50,8 @@ const words = args.filter((arg, i) => !arg.startsWith('--') && !(i > 0 && args[i
 const command = words.slice(0, 3).join(' ')
 if (state.failOn && command.startsWith(state.failOn)) { state.failOn = null; fail('interrupted by the test') }
 if (command === 'plugin list') answer({ plugins: [{ pluginKey: 'barisdemirhan.fluxer', status: 'idle' }] })
-if (command === 'bot list') answer({ bots: [{ id: 'h-1', name: 'Hoshi' }, { id: 'o-1', name: 'Orb' }] })
-if (command === 'automations list') answer({ automations: state.automations })
+if (command === 'bot list') answer({ bots: [{ id: 'h-1', name: 'Hoshi' }, { id: 'o-1', name: 'Orb' }].filter((bot) => !(state.botGone && bot.name === 'Hoshi')) })
+if (command === 'automations list') answer({ automations: state.botGone ? [] : state.automations })
 if (command === 'automations create') {
   const automation = { id: 'auto-' + (state.automations.length + 1), name: flag('--name'), bot: { botId: 'h-1' }, on: flag('--on'), runsIn: flag('--runs-in'), prompt: flag('--prompt') }
   state.automations.push(automation)
@@ -88,16 +88,41 @@ if (command.startsWith('bot tools connect')) {
 `
 
 /**
- * The fake `ssh`: records its arguments and runs only `cat <file>` against $HOME, the way the real
- * one reads the setup code on the remote host. A tunnel (-N -L) is never asked for here.
+ * The fake `ssh`. It reads the setup code with `cat <file>` against $HOME, like the real one on the
+ * remote host. As a tunnel (-N -L) it behaves like the real one next to an open ControlMaster
+ * (FAKE_SSH_MUX=1): unless the call opts out of the shared connection (ControlPath=none), it hands
+ * the forwarding to the "master" and exits 0 about a second later, with nothing listening. Otherwise
+ * it listens on the -L port and relays TCP to FAKE_SSH_TARGET_PORT, so the request's own Host header
+ * reaches the plugin unchanged. FAKE_SSH_DIE="<code>:<message>" makes it fail at once.
  */
 const FAKE_SSH = `#!/usr/bin/env node
 const fs = require('node:fs')
+const net = require('node:net')
 const path = require('node:path')
 const args = process.argv.slice(2)
 fs.appendFileSync(process.env.FAKE_SSH_LOG, JSON.stringify(args) + '\\n')
-if (args[1] !== 'cat' || args.length !== 3) { process.stderr.write('fake ssh: only cat'); process.exit(2) }
-process.stdout.write(fs.readFileSync(path.join(process.env.HOME, args[2]), 'utf8'))
+if (args.includes('-N')) {
+  if (process.env.FAKE_SSH_DIE) {
+    const [code, ...message] = process.env.FAKE_SSH_DIE.split(':')
+    process.stderr.write(message.join(':') + '\\n')
+    process.exit(Number(code))
+  }
+  const own = args.includes('ControlPath=none') || (args.includes('-S') && args[args.indexOf('-S') + 1] === 'none')
+  if (process.env.FAKE_SSH_MUX === '1' && !own) setTimeout(() => process.exit(0), 1000)
+  else {
+    const listen = Number(args[args.indexOf('-L') + 1].split(':')[0])
+    net.createServer((client) => {
+      const upstream = net.connect(Number(process.env.FAKE_SSH_TARGET_PORT), '127.0.0.1')
+      client.pipe(upstream).pipe(client)
+      client.on('error', () => upstream.destroy())
+      upstream.on('error', () => client.destroy())
+    }).listen(listen, '127.0.0.1')
+    process.on('SIGTERM', () => process.exit(0))
+  }
+} else {
+  if (args[1] !== 'cat' || args.length !== 3) { process.stderr.write('fake ssh: only cat'); process.exit(2) }
+  process.stdout.write(fs.readFileSync(path.join(process.env.HOME, args[2]), 'utf8'))
+}
 `
 
 type Run = { code: number | null; stdout: string; stderr: string }
@@ -208,8 +233,13 @@ async function world() {
   /** Runs the setup command; `onOwnerCode` plays the person who DMs the code. */
   function setup(args: string[], env: Record<string, string> = {}, onOwnerCode?: (code: string, index: number) => void): Promise<Run> {
     return new Promise((resolveRun) => {
-      const child = spawn(process.execPath, [SCRIPT, ...args, '--setup-url', base], {
+      // `--tunnel` leaves out --setup-url, so the script opens its own SSH tunnel to the plugin.
+      const tunnel = args.includes('--tunnel')
+      const given = args.filter((arg) => arg !== '--tunnel')
+      const child = spawn(process.execPath, [SCRIPT, ...given, ...(tunnel ? [] : ['--setup-url', base])], {
         env: {
+          FAKE_SSH_TARGET_PORT: new URL(base).port,
+          FLUXER_SETUP_REMOTE_PORT: new URL(base).port,
           PATH: `${bin}:${process.env.PATH}`,
           HOME: home,
           FAKE_ORCA_STATE: stateFile,
@@ -493,6 +523,53 @@ describe('fluxer-setup end to end', () => {
     await assert.rejects(readFile(join(e2e.home, '.orca', 'fluxer', 'setup-code')))
     // The orca CLI got the environment, and no argument anywhere holds a setup code.
     assert.ok((await e2e.orcaState()).calls.some((call) => call.includes('pd')))
+    await e2e.assertNoLeaks()
+  })
+
+  test('a remote plugin through an SSH tunnel: with a ControlMaster open the tunnel gets its own connection, and the request carries the plugin\'s own Host', async () => {
+    const e2e = await world()
+    const run = await e2e.setup(['--bot', 'Hoshi', '--server', SERVER, '--environment', 'pd', '--ssh', 'pd-host', '--tunnel', '--no-wait'], { ...SECRETS, FAKE_SSH_MUX: '1' })
+    assert.equal(run.code, 0, run.stderr)
+    const tunnels = (await e2e.sshCalls()).filter((call) => call.includes('-N'))
+    assert.equal(tunnels.length, 1)
+    assert.ok(tunnels[0]!.includes('ControlMaster=no') && tunnels[0]!.includes('ControlPath=none'), 'the tunnel shares the ControlMaster')
+    // The sign-in works through the tunnel as well, and nothing leaks.
+    assert.equal((await e2e.orcaState()).signedIn, true)
+    await e2e.assertNoLeaks()
+  })
+
+  test('a tunnel ssh that ends early is reported with its exit code and its message', async () => {
+    const e2e = await world()
+    const run = await e2e.setup(['--bot', 'Hoshi', '--environment', 'pd', '--ssh', 'pd-host', '--tunnel', 'status'], { FAKE_SSH_DIE: '3:Permission denied (publickey).' })
+    assert.equal(run.code, 1)
+    assert.match(run.stderr, /The SSH tunnel to pd-host ended early \(exit 3\): Permission denied \(publickey\)\./)
+  })
+
+  test('reset still works after the Orca bot is deleted: the plugin forgets its own state and says what it could not reach', async () => {
+    const e2e = await world()
+    const first = await e2e.setup(['--bot', 'Hoshi', '--server', SERVER], SECRETS, (code) => e2e.dmFromOwner(code))
+    assert.equal(first.code, 0, first.stderr)
+    assert.deepEqual((await e2e.w.request('state.get')).config.ownerUsers, ['7'])
+    await e2e.setOrca({ botGone: true })
+
+    // Other commands still refuse a bot that is gone.
+    const status = await e2e.setup(['status', '--bot', 'Hoshi'])
+    assert.equal(status.code, 1)
+    assert.match(status.stderr, /No Orca bot named Hoshi/)
+
+    const reset = await e2e.setup(['reset', '--bot', 'Hoshi'])
+    assert.equal(reset.code, 0, reset.stderr)
+    assert.match(reset.stdout + reset.stderr, /No Orca bot named Hoshi any more/)
+    assert.ok(reset.stdout.includes('plugin: bot token'))
+    assert.ok(reset.stdout.includes('plugin: owners (1)'))
+    const state = await e2e.w.request('state.get')
+    assert.equal(state.hasToken, false)
+    assert.equal(state.hasWebhookSecret, false)
+    assert.deepEqual(state.config.ownerUsers, [])
+    assert.equal(state.mcp.clients, 0)
+    // It looked for nothing on the bot and removed nothing from Orca.
+    const calls = (await e2e.orcaState()).calls.map((call) => call.join(' '))
+    assert.equal(calls.some((call) => call.startsWith('bot tools rm') || call.startsWith('automations remove')), false)
     await e2e.assertNoLeaks()
   })
 
