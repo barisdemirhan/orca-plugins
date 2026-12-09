@@ -46,6 +46,18 @@ describe('hidden secret prompt', () => {
     assert.deepEqual(terminal.input.rawModes, [true, false])
   })
 
+  test('SS3 keys (ESC O D, ESC O P) and a CSI sequence with parameters add nothing to the secret', async () => {
+    const readHidden = await loadReadHidden()
+    const terminal = fakeTerminal()
+    const answer = readHidden(terminal.input, terminal.output, 'Bot token')
+    // Left arrow in application cursor mode, F1, and Shift+Right with its parameters, between halves.
+    terminal.input.write(`${SECRET.slice(0, 6)}\u001bOD\u001bOP`)
+    terminal.input.write(`\u001b[1;2C${SECRET.slice(6)}\r`)
+    assert.equal(await answer, SECRET)
+    await new Promise((settle) => setImmediate(settle))
+    assert.equal(terminal.screen(), 'Bot token: \n')
+  })
+
   test('Ctrl-C stops the prompt without printing what was typed', async () => {
     const readHidden = await loadReadHidden()
     const terminal = fakeTerminal()

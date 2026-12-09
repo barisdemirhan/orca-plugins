@@ -120,6 +120,7 @@ function makeOrca(environment) {
 export function readHidden(input, output, label) {
   return new Promise((resolve, reject) => {
     let typed = ''
+    /** false, or where in an escape sequence the input is: 'start' after ESC, 'ss3', 'csi'. */
     let escape = false
     output.write(`${label}: `)
     const finish = (error) => {
@@ -132,9 +133,12 @@ export function readHidden(input, output, label) {
     }
     const onData = (chunk) => {
       for (const char of String(chunk)) {
-        if (escape) {
-          // Skip an escape sequence (arrow keys and the like) up to its final letter or tilde.
-          if (/[A-Za-z~]/.test(char)) escape = false
+        if (escape !== false) {
+          // Skip an escape sequence (arrow and function keys and the like): ESC O <one char> (SS3),
+          // ESC [ … up to a final byte in 0x40–0x7e (CSI), or ESC and one other char.
+          if (escape === 'start') escape = char === '[' ? 'csi' : char === 'O' ? 'ss3' : false
+          else if (escape === 'ss3') escape = false
+          else if (char >= '\u0040' && char <= '\u007e') escape = false
           continue
         }
         if (char === '\r' || char === '\n') return finish()
@@ -143,7 +147,7 @@ export function readHidden(input, output, label) {
           if (typed === '') return finish()
           continue
         }
-        if (char === '\u001b') escape = true
+        if (char === '\u001b') escape = 'start'
         else if (char === '\u007f' || char === '\b') typed = Array.from(typed).slice(0, -1).join('')
         else if (char === '\u0015') typed = ''
         else if (char === '\u0017') typed = typed.replace(/\S*\s*$/, '')
