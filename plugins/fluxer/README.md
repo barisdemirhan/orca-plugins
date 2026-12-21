@@ -139,8 +139,20 @@ Ajan araçları: `fluxer_find`, `fluxer_read`, `fluxer_post` (konu açma, 4000 k
 | Kart (`--card-file`) | `fluxer_post` `embeds` |
 | Düğmeli seçenek (`--choice`) | Düğme yok; `choices` ile sayı tepkileri |
 | Dosya gönderme / indirme | `fluxer_post` `files`, `fluxer_download` |
-| 👀 / ✅ tepkileri, konudan ayrılma | Aynı (`fluxer_leave_thread`) |
-| `orca bot reply`, otomasyon tetikleyicisi, bot ekranları | Eklentiyle olmaz; Orca çekirdeği gerekir |
+| 👀 / ✅ tepkileri | Aynı |
+| Konudan ayrılma | `fluxer_leave_thread`: konuya kısa bir onay satırı yazar, sonra ayrılır; biri botu anınca yeniden takip eder |
+| Mesaj düzenleme | Yok sayılır (Orca'nın yerel bağlayıcıları da düzenleme olayını işlemez) |
+| Mesaj silme | Bekleyen yanıt, yazıyor göstergesi, sunulan seçenekler ve gelen kutusu kaydı silinir |
+| Tam HTML sayfa | `fluxer_post`, `html` çitindeki tam belgeyi `.html` ek olarak yollar; parçacıklar satır içinde kalır |
+| Ajan hata verirse | ⚠️ tepkisi ve mesaja kısa bir yanıt bildirimi |
+
+### Resmî Orca'da eklentinin sınırı
+
+Eklenti stok Orca'da çalışır; aşağıdakiler eklenti API'sinin dışındadır:
+
+- `orca bot reply` ve konuşmaya bağlı yanıt, bot sohbeti rozeti/kaynağı, bot bağlantıları ekranı, "Who can ask" arayüzü: Fluxer konuşması Orca'nın bot sohbetine bağlanamaz. Ajan `fluxer_post` ile yanıtlar; izinler eklentinin kendi listeleridir.
+- Otomasyon tetikleyicisi `on: fluxer …` ve `inThread` / `from` / `exceptFrom` süzgeçleri: eklenti otomasyon kaynağı kaydedemez.
+- Ajanın son mesajını Fluxer'a göndermek: Orca eklentiye yalnız durum olayı verir, içerik vermez; ajan kendi yanıtını `fluxer_post` ile yazmalıdır.
 
 ## Güvenlik
 
@@ -186,7 +198,7 @@ Eklenti `@fluxerjs/core` yerine kendi küçük istemcisini kullanır: Node 22'ni
 
 ## Bilinen sınırlar
 
-- Fluxer'ın mesaj API'sinde düğme (components) yoktur; seçenekler tepkilerle sunulur. Mesaj düzenleme ve silme olayları ajanı uyandırmaz.
+- Fluxer'ın mesaj API'sinde düğme (components) yoktur; seçenekler tepkilerle sunulur. Mesaj düzenleme ve silme olayları ajanı uyandırmaz (silme yalnız bekleyen yanıtı iptal eder).
 - MCP portu 39271 sabittir; çakışırsa sunucu başlamaz.
 - Orca masaüstü uygulaması uzak sunucudaki eklentinin panelini göstermez ([docs/upstream-issue-draft.md](docs/upstream-issue-draft.md)); kurulum bu yüzden `fluxer-setup` ile yapılır.
 - Kurulum kodu dosyası Orca kullanıcısıyla aynı işletim sistemi kullanıcısı olarak çalışan her süreç tarafından okunabilir; kabuk erişimi olan bir ajan da buna dahildir. Böyle bir ajan ayarları değiştirebilir ya da sahipsiz bir botta ilk sahip kodunu üretebilir; sahip olmak için yine de kodun Fluxer'dan gönderilmesi gerekir. Sahip varken sahip listesine dokunamaz.

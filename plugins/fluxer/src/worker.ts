@@ -92,6 +92,7 @@ const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
 const EYES = '👀'
 const DONE = '✅'
 const FAILED = '⚠️'
+const FAILURE_NOTICE = 'The agent stopped before it could answer this message. Ask again to retry.'
 
 const KEY = {
   config: 'config',
@@ -544,6 +545,14 @@ class FluxerPlugin {
           this.orca.log(`message: ${describe(error)}`)
         )
         return
+      case 'MESSAGE_DELETE':
+        this.onMessagesDeleted([record?.id])
+        return
+      case 'MESSAGE_DELETE_BULK':
+        this.onMessagesDeleted(Array.isArray(record?.ids) ? (record.ids as unknown[]) : [])
+        return
+      // MESSAGE_UPDATE is ignored on purpose: an edit never wakes the agent a second time. Orca's own
+      // local connectors (Lark, Telegram) handle no edit events either.
       case 'MESSAGE_REACTION_ADD':
         void this.onReaction(data as ReactionEvent).catch((error: unknown) =>
           this.orca.log(`reaction: ${describe(error)}`)
@@ -625,6 +634,29 @@ class FluxerPlugin {
       await this.react(message.channel_id, message.id, EYES)
     }
     this.publish()
+  }
+
+  /**
+   * A deleted message can no longer be answered: its wait ends (no typing, no ✅ on nothing), its
+   * offered choices go, and its text leaves the inbox that fluxer_find reads. An agent that was
+   * already launched keeps running; the plugin cannot stop it.
+   */
+  private onMessagesDeleted(ids: unknown[]): void {
+    let changed = false
+    for (const id of ids) {
+      if (typeof id !== 'string') continue
+      this.choices.delete(id)
+      if (this.pending.delete(id)) {
+        this.stopTyping(id)
+        changed = true
+      }
+      const before = this.inbox.length
+      this.inbox = this.inbox.filter((event) => event.message_id !== id)
+      changed = changed || this.inbox.length !== before
+    }
+    if (changed) {
+      this.publish()
+    }
   }
 
   // ---- reaction choices ----
@@ -1001,8 +1033,23 @@ class FluxerPlugin {
         const outcome = payload.mainAgent?.outcome
         const failed = outcome === 'failure' || outcome === 'cancellation' || outcome === 'interruption'
         void this.resolve(pending.messageId, failed ? FAILED : DONE)
+        if (failed) {
+          void this.notifyFailure(pending.channelId, pending.messageId)
+        }
         return
       }
+    }
+  }
+
+  /**
+   * Orca gives a plugin no final agent message, so this is the closest to Slack's "send the last
+   * message back": when the agent ends in failure, say so in the channel instead of only a ⚠️.
+   */
+  private async notifyFailure(channelId: string, messageId: string): Promise<void> {
+    try {
+      await this.rest?.createMessage(channelId, { content: FAILURE_NOTICE, replyTo: messageId })
+    } catch (error) {
+      this.orca.log(`failure notice on ${messageId}: ${describe(error)}`)
     }
   }
 

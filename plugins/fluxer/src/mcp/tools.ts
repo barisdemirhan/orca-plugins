@@ -1,6 +1,7 @@
 // The Fluxer tools agents call through the plugin's MCP server.
 import type { FluxerRest, RichEmbed, UploadFile } from '../fluxer/rest'
 import type { FluxerMessage } from '../fluxer/types'
+import { htmlFileName, splitHtmlDocuments } from '../html-pages'
 import type { WakeEvent } from '../triggers'
 import type { McpTool, ToolResult } from './server'
 
@@ -8,6 +9,7 @@ export const MAX_MESSAGE_LENGTH = 4000
 export const MAX_FILE_BYTES = 10 * 1024 * 1024
 const MAX_FILES = 10
 const FIND_SCAN_LIMIT = 300
+const LEAVE_NOTE = 'I left this thread. Mention me to bring me back.'
 const MAX_EMBEDS = 10
 export const MAX_CHOICES = 5
 /** Reactions that stand for choices, in order: Fluxer messages have no buttons. */
@@ -402,9 +404,26 @@ export function createTools(context: ToolContext): McpTool[] {
         const channelId = snowflake(args, 'channel_id', true)
         const replyTo = snowflake(args, 'reply_to')
         const threadName = str(args, 'thread_name')
-        const content = str(args, 'content') ?? ''
+        let content = str(args, 'content') ?? ''
         const files = await loadFiles(args.files, context)
         const embeds = parseEmbeds(args.embeds)
+        // Whole HTML pages in ```html fences go as .html files, like Orca's Slack reply path; only
+        // when nothing else is attached, they all fit one upload, and none is over the file limit.
+        if (files.length === 0 && embeds.length === 0 && /(`{3}|~{3})[^\S\n]*html/i.test(content)) {
+          const split = splitHtmlDocuments(content)
+          const pages = split.documents.map((document) => Buffer.from(document, 'utf8'))
+          if (
+            split.documents.length > 0 &&
+            split.documents.length <= MAX_FILES &&
+            pages.every((page) => page.byteLength <= MAX_FILE_BYTES)
+          ) {
+            const taken = new Set<string>()
+            for (const [index, document] of split.documents.entries()) {
+              files.push({ filename: htmlFileName(document, taken), data: pages[index]!, contentType: 'text/html' })
+            }
+            content = split.text
+          }
+        }
         const choices = parseChoices(args.choices)
         if (content.trim() === '' && files.length === 0 && embeds.length === 0) {
           throw new Error('content, embeds or files is required')
@@ -569,6 +588,12 @@ export function createTools(context: ToolContext): McpTool[] {
       annotations: { idempotentHint: true, openWorldHint: true },
       async call(args) {
         const threadId = snowflake(args, 'thread_id', true)
+        // Slack/Discord say so in the thread when the bot steps out; a failed note must not block leaving.
+        try {
+          await context.rest().createMessage(threadId, { content: LEAVE_NOTE })
+        } catch {
+          // best effort
+        }
         context.leftThread(threadId)
         await context.rest().leaveThread(threadId)
         return json({ ok: true, thread_id: threadId })

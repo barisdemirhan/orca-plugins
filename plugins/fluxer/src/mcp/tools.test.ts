@@ -71,6 +71,12 @@ function harness() {
     if (/^\/channels\/200\/messages\/\d+\/reactions\/.+\/@me$/.test(path) && method === 'PUT') {
       return new Response(null, { status: 204 })
     }
+    if (path === '/channels/300/messages' && method === 'POST') {
+      return Response.json({ id: '700', channel_id: '300', author: { id: BOT, username: 'orcabot' }, content: '' })
+    }
+    if (path === '/channels/300/thread-members/@me' && method === 'DELETE') {
+      return new Response(null, { status: 204 })
+    }
     if (path === '/channels/200/messages' && method === 'POST') {
       nextId += 1
       return Response.json({ id: String(nextId), channel_id: '200', author: { id: BOT, username: 'orcabot' }, content: '' })
@@ -110,6 +116,16 @@ function harness() {
 }
 
 describe('Fluxer tools', () => {
+  test('fluxer_leave_thread says goodbye in the thread, then leaves it', async () => {
+    const { run, requests } = harness()
+    await run('fluxer_leave_thread', { thread_id: '300' })
+    assert.deepEqual(
+      requests.map((entry) => `${entry.method} ${entry.path}`),
+      ['POST /channels/300/messages', 'DELETE /channels/300/thread-members/@me']
+    )
+    assert.match((requests[0]!.body as { content: string }).content, /Mention me/)
+  })
+
   test('fluxer_edit and fluxer_delete refuse messages the bot did not author', async () => {
     const { run, requests } = harness()
     await assert.rejects(run('fluxer_edit', { channel_id: '200', message_id: '501', content: 'x' }), /Only messages the bot sent/)
@@ -185,5 +201,20 @@ describe('Fluxer tools', () => {
     assert.equal(result.files[0].path, '/tmp/fluxer-downloads/502/rapor.pdf')
     await assert.rejects(run('fluxer_download', { channel_id: '200', message_id: '501' }), /no attachments/)
     await assert.rejects(run('fluxer_download', { channel_id: '200', message_id: '502', filename: 'baska.png' }), /No attachment named/)
+  })
+
+  test('fluxer_post sends whole html pages in html fences as .html files, snippets stay inline', async () => {
+    const { run, requests } = harness()
+    const page = '<!doctype html><html><head><title>Rapor</title></head><body>x</body></html>'
+    await run('fluxer_post', { channel_id: '200', content: `Hazır\n\n\`\`\`html\n${page}\n\`\`\`` })
+    const request = requests[0]!
+    assert.ok(request.body instanceof FormData)
+    const payload = JSON.parse(String(request.body.get('payload_json'))) as { content: string; attachments: { filename: string }[] }
+    assert.equal(payload.content, 'Hazır')
+    assert.deepEqual(payload.attachments.map((file) => file.filename), ['rapor.html'])
+    assert.equal(await (request.body.get('files[0]') as File).text(), page)
+
+    await run('fluxer_post', { channel_id: '200', content: '```html\n<b>parça</b>\n```' })
+    assert.equal((requests[1]!.body as { content: string }).content, '```html\n<b>parça</b>\n```')
   })
 })

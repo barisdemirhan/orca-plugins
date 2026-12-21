@@ -449,6 +449,30 @@ describe('worker', () => {
     assert.equal((await w.request('state.get')).pendingReplies, 0)
   })
 
+  test('agent path: a failed agent leaves ⚠️ and a short reply notice on the message', async () => {
+    const { worker: w, requests, sockets } = await start({
+      token: 'test-token',
+      config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude' }
+    })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: mention })
+    await until(() => reactions(requests).length === 1, 'the 👀 reaction')
+    await w.emit('agent.status.changed', {
+      workspaceId: 'ws-1',
+      paneKey: 'pane-1',
+      terminalId: 'term-1',
+      state: 'done',
+      receivedAt: NOW,
+      mainAgent: { state: 'done', outcome: 'failure', stateStartedAt: NOW }
+    })
+    await until(() => reactions(requests).some((line) => line.includes('⚠️')), 'the ⚠️ reaction')
+    await until(() => requests.some((request) => request.method === 'POST' && request.url.endsWith('/channels/200/messages')), 'the notice')
+    const notice = requests.find((request) => request.method === 'POST' && request.url.endsWith('/channels/200/messages'))!
+    assert.match(String(notice.body), /stopped before it could answer/)
+    assert.match(String(notice.body), /"message_id":"400"/)
+  })
+
   test('webhook path: posts the event to the configured URL with a Standard Webhooks signature', async () => {
     const { worker: w, requests, sockets } = await start({
       token: 'test-token',
@@ -1609,5 +1633,60 @@ describe('typing, choices and downloads', () => {
     assert.equal(path.startsWith(join(setupDir, 'downloads', '400')), true)
     assert.equal(path.includes('..'), false)
     assert.equal(await readFile(path, 'utf8'), 'abc')
+  })
+
+  test('a deleted message ends its wait: no more typing, no ✅, gone from the inbox; an edit does nothing', async () => {
+    const { worker: w, requests, sockets } = await start({
+      token: 'test-token',
+      config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude' }
+    })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: mention })
+    await until(() => typingCalls(requests) === 1, 'typing')
+    assert.equal((await w.request('state.get')).pendingReplies, 1)
+
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_UPDATE', s: 3, d: { ...mention, content: '<@100> başka şey' } })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(prompts(w).length, 1)
+    assert.equal((await w.request('state.get')).pendingReplies, 1)
+
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_DELETE', s: 4, d: { id: '400', channel_id: '200' } })
+    await until(() => scheduled.every((timer) => timer.ms !== 8000), 'typing to stop')
+    assert.equal((await w.request('state.get')).pendingReplies, 0)
+    await w.emit('agent.status.changed', {
+      workspaceId: 'ws-1',
+      paneKey: 'pane-1',
+      terminalId: 'term-1',
+      state: 'done',
+      receivedAt: NOW,
+      mainAgent: { state: 'done', outcome: 'success', stateStartedAt: NOW }
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(reactions(requests).some((line) => line.includes('✅')), false)
+  })
+
+  test('a bulk delete drops the offered choices, so a later click wakes nobody', async () => {
+    const { worker: w, sockets } = await start({
+      token: FAKE_TOKEN,
+      config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude', reactions: false }
+    })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    routes = (url, method) =>
+      method === 'POST' && url.pathname === '/api/v1/channels/200/messages'
+        ? Response.json({ id: '720', channel_id: '200', author: { id: '100', username: 'orcabot' }, content: 'x' })
+        : null
+    const bearer = await mcpBearer(w)
+    await callTool(w, bearer, 'fluxer_post', { channel_id: '200', content: 'x', choices: ['a'] })
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_DELETE_BULK', s: 3, d: { ids: ['720', '721'], channel_id: '200' } })
+    sockets[0]!.server({
+      op: 0,
+      t: 'MESSAGE_REACTION_ADD',
+      s: 4,
+      d: { channel_id: '200', message_id: '720', guild_id: '900', user_id: '1', emoji: { name: '1️⃣' } }
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(prompts(w).length, 0)
   })
 })
