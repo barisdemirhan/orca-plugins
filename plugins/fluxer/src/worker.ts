@@ -384,7 +384,10 @@ class FluxerPlugin {
     this.access = new AccessRequests({
       config: () => this.config,
       validate: (patch) => void this.validateConfig({ ...this.config, ...patch }),
-      save: (patch, expected) => this.saveConfig(patch, expected),
+      save: (patch, expected) =>
+        this.saveConfig(patch, (current) => {
+          if (JSON.stringify(accessOf(current)) !== expected) throw new StaleAccess()
+        }),
       rest,
       botUserId: () => this.botUser?.id ?? null,
       now: () => runtime.clock.now(),
@@ -1630,10 +1633,13 @@ class FluxerPlugin {
         )
       }
     }
-    // Validate first: a list the sanitizer would drop entries from must not pass as a narrowing.
-    this.validateConfig({ ...this.config, ...input })
-    this.assertTightens(input)
-    return this.saveConfig(input)
+    // Checked inside the write, against the settings it is written over, not against those from
+    // before an earlier write lands.
+    return this.saveConfig(input, (current) => {
+      // Validate first: a list the sanitizer would drop entries from must not pass as a narrowing.
+      this.validateConfig({ ...current, ...input })
+      this.assertTightens(input, current)
+    })
   }
 
   /**
@@ -1642,9 +1648,9 @@ class FluxerPlugin {
    * What counts as widening is `widenedSettings`; /setup enforces it for these four settings only
    * (on a server without a panel it may still open allowedChannels).
    */
-  private assertTightens(input: Partial<FluxerConfig>): void {
+  private assertTightens(input: Partial<FluxerConfig>, config: FluxerConfig): void {
     const changes = (typeof input === 'object' && input !== null ? input : {}) as Partial<FluxerConfig>
-    const current = accessOf(this.config)
+    const current = accessOf(config)
     const next: AccessSettings = { ...current }
     for (const key of ['allowedUsers', 'allowedRoles', 'blockedUsers'] as const) {
       if (Object.hasOwn(changes, key)) next[key] = idList(changes[key])
@@ -1669,11 +1675,11 @@ class FluxerPlugin {
     return write
   }
 
-  /** `expected`: the access settings the change was worked out from; any others refuse it. */
-  private async saveConfig(input: Partial<FluxerConfig>, expected?: string): Promise<FluxerState> {
+  /** `check` sees the settings `input` is written over, and throws to refuse it. */
+  private async saveConfig(input: Partial<FluxerConfig>, check?: (current: FluxerConfig) => void): Promise<FluxerState> {
     let previous = this.config
     await this.writeConfig((current) => {
-      if (expected !== undefined && JSON.stringify(accessOf(current)) !== expected) throw new StaleAccess()
+      check?.(current)
       previous = current
       return this.validateConfig({ ...current, ...input })
     })

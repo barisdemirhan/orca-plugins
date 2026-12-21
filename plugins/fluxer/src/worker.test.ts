@@ -2292,3 +2292,57 @@ describe('a setting that cannot be stored', () => {
     assert.deepEqual([now.blockedUsers, now.dmAllowedUsers], [[], ['41']])
   })
 })
+
+describe('/setup while another change is being stored', () => {
+  test('is checked against the settings it would write over', async () => {
+    let gate: Promise<void> | null = null
+    let held = 0
+    const t = await withAccess(
+      { blockedUsers: ['50'], allowedUsers: ['5', '6'], allowedRoles: ['8', '9'] },
+      {
+        'storage.set': async (params: { key: string }) => {
+          if (gate && params.key === 'config') {
+            held += 1
+            await gate
+          }
+          return { ok: true }
+        }
+      }
+    )
+    const session = await setupSession(t.worker)
+    // The address is read once: `post` asks the worker for it first, which would wait behind the held write.
+    const url = `${new URL((await t.worker.request('state.get')).mcp.url).origin}/setup`
+    const setup = async (input: Record<string, unknown>) => {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ session, action: 'config.save', input })
+      })
+      return { status: response.status, json: (await response.json()) as Record<string, unknown> }
+    }
+    const cases: [string, Record<string, unknown>, Record<string, unknown>, unknown][] = [
+      ['blockedUsers', { add: { blockedUsers: ['42'] } }, { blockedUsers: ['50', '60'] }, ['50', '42']],
+      ['allowedUsers', { remove: { allowedUsers: ['6'] } }, { allowedUsers: ['5', '6'] }, ['5']],
+      ['allowedRoles', { remove: { allowedRoles: ['9'] } }, { allowedRoles: ['8', '9'] }, ['8']],
+      ['onlyInThreads', { onlyInThreads: true }, { onlyInThreads: false }, true]
+    ]
+    for (const [key, change, stale, kept] of cases) {
+      let release = () => {}
+      gate = new Promise((resolve) => (release = resolve))
+      const before = held
+      const narrowing = t.set(change)
+      await until(() => held > before, 'the delayed write')
+      const widening = setup(stale)
+      await settle()
+      release()
+      gate = null
+      assert.equal((await narrowing).isError, false)
+      const refused = await widening
+      assert.equal(refused.status, 400, key)
+      assert.match(String(refused.json.error), new RegExp(`can only narrow ${key}`))
+      assert.deepEqual((await t.access())[key], kept, key)
+    }
+    assert.equal((await setup({ blockedUsers: ['50', '42', '60'] })).status, 200)
+    assert.deepEqual((await t.access()).blockedUsers, ['50', '42', '60'])
+  })
+})
