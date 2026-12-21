@@ -445,12 +445,19 @@ export function createTools(context: ToolContext): McpTool[] {
           replyTarget = undefined
           context.followThread(thread.id)
         }
-        if (choices.length > 0) {
-          // People must see what each number stands for before they click it.
-          const list = choices.map((label, index) => `${CHOICE_EMOJIS[index]} ${label}`).join('\n')
-          content = content.trim() === '' ? list : `${content.trimEnd()}\n\n${list}`
-        }
         const pieces = content === '' ? [''] : splitMessage(content)
+        if (choices.length > 0) {
+          // People must see what each number stands for before they click it, so the list is never split:
+          // it ends the last piece, or follows as its own message.
+          const list = choices.map((label, index) => `${CHOICE_EMOJIS[index]} ${label}`).join('\n')
+          const tail = pieces[pieces.length - 1]!.trimEnd()
+          const joined = tail === '' ? list : `${tail}\n\n${list}`
+          if (joined.length <= MAX_MESSAGE_LENGTH) {
+            pieces[pieces.length - 1] = joined
+          } else {
+            pieces.push(list)
+          }
+        }
         const ids: string[] = []
         for (const [index, piece] of pieces.entries()) {
           const last = index === pieces.length - 1
@@ -617,8 +624,9 @@ export function createTools(context: ToolContext): McpTool[] {
             // best effort
           }
         }
-        await context.leftThread(threadId)
+        // Waiting messages are closed only once the bot is really out: a refused leave changes nothing.
         await context.rest().leaveThread(threadId)
+        await context.leftThread(threadId)
         return json({ ok: true, thread_id: threadId })
       }
     }

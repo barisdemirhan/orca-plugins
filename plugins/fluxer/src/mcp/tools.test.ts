@@ -92,13 +92,16 @@ function harness() {
   const posted: { channelId: string; replyTo: string | null; ids: string[] }[] = []
   const offers: { channelId: string; messageId: string; labels: string[] }[] = []
   const saved: { messageId: string; filename: string; url: string }[] = []
+  const left: string[] = []
   const context: ToolContext = {
     rest: () => rest,
     botUserId: () => BOT,
     inbox: () => [],
     posted: (channelId, replyTo, ids) => posted.push({ channelId, replyTo, ids }),
     followThread: () => {},
-    leftThread: async () => {},
+    leftThread: async (threadId) => {
+      left.push(threadId)
+    },
     isFollowedThread: (threadId) => threadId === '300',
     isDownload: () => false,
     isThread: () => false,
@@ -114,7 +117,7 @@ function harness() {
   const tools = createTools(context)
   const tool = (name: string) => tools.find((entry) => entry.name === name)!
   const run = (name: string, args: Record<string, unknown>) => tool(name).call(args, new AbortController().signal, { session: 'test' })
-  return { run, requests, posted, offers, saved }
+  return { run, requests, posted, offers, saved, left }
 }
 
 describe('Fluxer tools', () => {
@@ -126,6 +129,14 @@ describe('Fluxer tools', () => {
       ['POST /channels/300/messages', 'DELETE /channels/300/thread-members/@me']
     )
     assert.match((requests[0]!.body as { content: string }).content, /Mention me/)
+  })
+
+  test('fluxer_leave_thread keeps the waiting state when Fluxer refuses the leave', async () => {
+    const { run, left } = harness()
+    await assert.rejects(run('fluxer_leave_thread', { thread_id: '200' }))
+    assert.deepEqual(left, [])
+    await run('fluxer_leave_thread', { thread_id: '300' })
+    assert.deepEqual(left, ['300'])
   })
 
   test('fluxer_edit and fluxer_delete refuse messages the bot did not author', async () => {
@@ -194,6 +205,15 @@ describe('Fluxer tools', () => {
     )
     assert.deepEqual(offers, [{ channelId: '200', messageId: '601', labels: ['Evet', 'Hayır'] }])
     await assert.rejects(run('fluxer_post', { channel_id: '200', content: 'x', choices: ['1', '2', '3', '4', '5', '6'] }), /at most 5/)
+  })
+
+  test('fluxer_post never splits the choice list; it stays whole on the message with the reactions', async () => {
+    const { run, requests } = harness()
+    const text = 'y'.repeat(3980)
+    await run('fluxer_post', { channel_id: '200', content: text, choices: ['Evet', 'Hayır', 'Belki'] })
+    const sent = requests.filter((entry) => entry.method === 'POST').map((entry) => (entry.body as { content: string }).content)
+    assert.deepEqual(sent, [text, '1️⃣ Evet\n2️⃣ Hayır\n3️⃣ Belki'])
+    assert.ok(requests.filter((entry) => entry.method === 'PUT').every((entry) => entry.path.startsWith('/channels/200/messages/602/')))
   })
 
   test('fluxer_download saves only the attachments of the given message', async () => {
