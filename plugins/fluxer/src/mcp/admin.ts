@@ -284,7 +284,7 @@ export function createAdminTools(context: AdminContext): McpTool[] {
       name: 'fluxer_access_set',
       title: 'Change who can wake the Fluxer bot',
       description:
-        'Changes the access settings (read them with fluxer_access_get). add / remove are id lists per setting: allowedUsers, allowedRoles, allowedChannels, blockedUsers, dmAllowedUsers. Narrowing applies at once. Anything that lets more people in (removing the last id of allowedUsers, allowedRoles or allowedChannels included) is only applied after the owner reacts ✅ to a DM the bot sends them. Owners cannot be changed.',
+        'Changes the access settings (read them with fluxer_access_get). add / remove are id lists per setting: allowedUsers, allowedRoles, allowedChannels, blockedUsers, dmAllowedUsers. Narrowing applies at once. Anything that lets more people in (removing the last id of allowedUsers, allowedRoles or allowedChannels included) is only applied after the owner reacts ✅ to a DM the bot sends them; so is a change that would leave the owner no way to wake the bot. Owners cannot be changed.',
       properties: {
         add: { type: 'object', description: 'Ids to add, per list' },
         remove: { type: 'object', description: 'Ids to remove, per list' },

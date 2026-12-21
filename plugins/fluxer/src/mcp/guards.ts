@@ -1,5 +1,5 @@
-// Rules put around the existing tools: whom fluxer_post may DM, and that no agent tool touches an
-// access confirmation the plugin sent to an owner.
+// Rules put around the existing tools: whom the agent may send something to in a DM, and that no
+// agent tool touches an access confirmation the plugin sent to an owner.
 import type { McpTool } from './server'
 
 export type GuardContext = {
@@ -7,7 +7,7 @@ export type GuardContext = {
    * The channel to post in, for `user_id` (opening the DM) or `channel_id`. Throws when it is a DM
    * with someone the bot may not DM; `warning` says what the agent should know about the answer.
    */
-  postTarget(to: { userId: string } | { channelId: string }): Promise<{ channelId: string; warning?: string }>
+  postTarget(to: { userId: string } | { channelId: string; refuseGroup?: boolean }): Promise<{ channelId: string; warning?: string }>
   /** True for an access confirmation message. */
   isProtected(messageId: string): Promise<boolean>
 }
@@ -62,6 +62,11 @@ export function guardTools(tools: McpTool[], context: GuardContext): McpTool[] {
       async call(args, signal, caller) {
         if (typeof args.message_id === 'string' && (await context.isProtected(args.message_id))) {
           throw new Error('This is an access confirmation for an owner; agent tools cannot change it')
+        }
+        // New text in an old message, or a new reaction, reaches the other side like a new message.
+        const delivers = tool.name === 'fluxer_edit' || (tool.name === 'fluxer_react' && args.remove !== true)
+        if (delivers && typeof args.channel_id === 'string' && ID.test(args.channel_id)) {
+          await context.postTarget({ channelId: args.channel_id, refuseGroup: true })
         }
         return tool.call(args, signal, caller)
       }

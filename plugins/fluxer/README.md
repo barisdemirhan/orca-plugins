@@ -116,7 +116,7 @@ Orca, uzak bir Orca sunucusundaki eklentinin panelini göstermez. Erişim ayarla
 
 - **Okuma:** `fluxer_access_get` kanalda kimin (`allowedUsers`), hangi rolün (`allowedRoles`), hangi kanalların (`allowedChannels`), yalnız konu içinin (`onlyInThreads`), engellilerin (`blockedUsers`), DM izin listesinin (`dmAllowedUsers`), DM anahtarının (`respondToDMs`) ve sahiplerin güncel hâlini verir. `admin_grant` istemez.
 - **Değiştirme:** `fluxer_access_set` yönetim aracıdır; yalnız sahibin mesajıyla uyanan oturum kullanabilir. `add` / `remove` listeleri ve `onlyInThreads` / `respondToDMs` alır.
-- **Daraltma hemen uygulanır.** Kimseyi fazladan içeri almayan değişiklik (engel eklemek, DM listesinden çıkarmak, konu şartını açmak…) beklemez.
+- **Daraltma hemen uygulanır.** Kimseyi fazladan içeri almayan değişiklik (engel eklemek, DM listesinden çıkarmak, konu şartını açmak…) beklemez. Tek istisna: değişiklikten sonra isteyen sahibin botu uyandırabileceği hiçbir yol kalmıyorsa (DM kapalı ve dinlenen kanalların hiçbirinde yazamıyor) istek genişletme gibi ✅ bekler ve onay mesajı bunu açıkça söyler.
 - **Genişletme sahibin onayını bekler.** Bot, isteği gönderen sahibe DM'le neyin değişeceğini ad, kullanıcı adı ve kimlikle yazar ve altına ✅ / ❌ koyar. Yalnız o sahibin o mesaja verdiği ✅ uygular. Onay tek kullanımlıktır, 10 dakika geçerlidir, eklenti yeniden başlarsa ya da ayarlar bu arada değişirse düşer. Sahip başına bir istek bekler; yenisi eskisini iptal eder. Bot sonucu DM ile bildirir; bu tepki ajanı uyandırmaz.
 - **Boşalan liste genişletmedir:** `allowedUsers`, `allowedRoles` ya da `allowedChannels` listesinden son kaydı silmek herkese ya da her kanala açar. `dmAllowedUsers` boşalınca yalnız sahipler kalır; bu daraltmadır.
 - Bir istekte genişleten bir parça varsa isteğin **tamamı** onay bekler.
@@ -126,6 +126,7 @@ Orca, uzak bir Orca sunucusundaki eklentinin panelini göstermez. Erişim ayarla
 ### DM başlatmak ve adla bulmak
 
 - `fluxer_post`, `channel_id` yerine `user_id` alır (ikisinden tam biri) ve DM'i kendisi açar. Yalnız sahiplere ve DM izin listesindekilere gönderir; engelli kişi her zaman reddedilir. `channel_id` bir DM kanalıysa aynı kural geçerlidir (grup DM'inde herkes listede olmalı). `admin_grant` istemez, çünkü istek başka bir bottan da gelebilir. `respondToDMs` kapalıysa mesaj gider, ama sonuç karşı tarafın yanıtının ajanı uyandırmayacağını söyler.
+- Aynı kural DM'deki eski mesajı `fluxer_edit` ile değiştirmekte ve `fluxer_react` ile tepki eklemekte de geçerlidir; grup DM'inde bu ikisi her zaman reddedilir.
 - `fluxer_lookup` kanalı ya da kişiyi adıyla bulur (en az 2 harf, en çok 10 sonuç). Türkçe harflerde büyük/küçük ve aksan farkı önemsizdir. Yalnız botun görebildiği kanallar döner; kişi sonucunda `can_dm` botun ona DM başlatıp başlatamayacağını söyler. Sunucu başına en çok 10.000 üye taranır.
 
 ## Ad ve avatar

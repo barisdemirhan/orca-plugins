@@ -1,10 +1,10 @@
 // Changes to the access settings asked for by an agent woken by an owner. Narrowing applies at
-// once. Widening waits: the plugin itself DMs that owner what would change and applies it only on
+// once. Widening, or narrowing that would leave that owner no way to wake the bot, waits: the plugin itself DMs that owner what would change and applies it only on
 // the owner's own ✅ on that message. Waiting requests live in memory, so a restart drops them.
 import { ACCESS_FLAGS, ACCESS_LISTS, accessOf, widenedSettings, type AccessList, type AccessSettings } from './access'
 import { RecentIds } from './filter'
 import { FluxerHttpError, type FluxerRest } from './fluxer/rest'
-import type { ReactionEvent } from './fluxer/types'
+import { isDirectChannel, isThreadChannel, type ReactionEvent } from './fluxer/types'
 import type { FluxerConfig } from './protocol'
 
 export const APPROVAL_TTL_MS = 10 * 60 * 1000
@@ -12,12 +12,21 @@ const MAX_IDS_PER_REQUEST = 30
 const MAX_NOTICE_LENGTH = 4000
 const APPROVE = '✅'
 const REJECT = '❌'
+/** Channel types nobody writes messages in: category, forum, link. */
+const NO_MESSAGES = [4, 15, 998]
+
+export class StaleAccess extends Error {
+  constructor() {
+    super('The access settings changed meanwhile; nothing was saved. Read them and ask again.')
+  }
+}
 
 export type AccessRequestContext = {
   config(): FluxerConfig
   /** Throws for a patch that cannot be saved. */
   validate(patch: Partial<AccessSettings>): void
-  save(patch: Partial<AccessSettings>): Promise<unknown>
+  /** Throws StaleAccess when the settings are no longer `expected`; on any error nothing changes. */
+  save(patch: Partial<AccessSettings>, expected: string): Promise<unknown>
   rest(): FluxerRest
   botUserId(): string | null
   now(): number
@@ -122,24 +131,55 @@ export class AccessRequests {
     }
     this.context.validate(patch)
     const widened = widenedSettings(current, next)
-    if (widened.length === 0) {
-      await this.context.save(patch)
+    const lockedOut = !(await this.ownerCanWake(ownerId, next))
+    if (widened.length === 0 && !lockedOut) {
+      await this.context.save(patch, JSON.stringify(current))
       return { changed: true, settings: accessOf(this.context.config()) }
     }
-    const sent = this.sending.then(() => this.ask(ownerId, current, next, patch))
+    const sent = this.sending.then(() => this.ask(ownerId, current, next, patch, lockedOut))
     this.sending = sent.catch(() => undefined)
     await sent
     return {
       changed: false,
       waiting_for_owner: true,
       widens: widened,
+      ...(lockedOut ? { locks_owner_out: true } : {}),
       note: 'Nothing has changed yet, narrowing parts of this request included. The owner was sent a DM and has 10 minutes to react ✅. You cannot approve it; do not ask again unless the owner wants it.'
     }
   }
 
-  private async ask(ownerId: string, current: AccessSettings, next: AccessSettings, patch: Partial<AccessSettings>): Promise<void> {
+  /** Whether `ownerId` could still wake the bot: by DM, or in a channel it would listen to. */
+  private async ownerCanWake(ownerId: string, settings: AccessSettings): Promise<boolean> {
+    if (settings.blockedUsers.includes(ownerId)) return false
+    // Owners may always DM and always pass the "who can ask" lists.
+    if (settings.respondToDMs || settings.allowedChannels.length === 0) return true
+    for (const id of settings.allowedChannels) {
+      const channel = await this.find(() => this.context.rest().getChannel(id))
+      if (!channel || isDirectChannel(channel.type) || NO_MESSAGES.includes(channel.type)) continue
+      if (!settings.onlyInThreads || isThreadChannel(channel.type)) return true
+    }
+    return false
+  }
+
+  /** Null for what Fluxer does not have or does not let the bot see. */
+  private async find<T>(run: () => Promise<T>): Promise<T | null> {
+    try {
+      return await run()
+    } catch (error) {
+      if (error instanceof FluxerHttpError && (error.status === 403 || error.status === 404)) return null
+      throw error
+    }
+  }
+
+  private async ask(
+    ownerId: string,
+    current: AccessSettings,
+    next: AccessSettings,
+    patch: Partial<AccessSettings>,
+    lockedOut: boolean
+  ): Promise<void> {
     const rest = this.context.rest()
-    const content = await this.describe(current, next)
+    const content = await this.describe(current, next, lockedOut)
     if (content.length > MAX_NOTICE_LENGTH) {
       throw new Error('Too many changes to show in one confirmation; ask for fewer ids at a time')
     }
@@ -164,7 +204,7 @@ export class AccessRequests {
     }
   }
 
-  private async describe(current: AccessSettings, next: AccessSettings): Promise<string> {
+  private async describe(current: AccessSettings, next: AccessSettings, lockedOut: boolean): Promise<string> {
     const lines: string[] = []
     const changes = ACCESS_LISTS.flatMap((key) => [
       ...next[key].filter((id) => !current[key].includes(id)).map((id) => ({ key, id, verb: 'add' })),
@@ -186,8 +226,12 @@ export class AccessRequests {
     if (current.allowedChannels.length > 0 && next.allowedChannels.length === 0) {
       lines.push('Result: allowedChannels becomes empty, so I listen in EVERY channel I can see.')
     }
+    if (lockedOut) {
+      lines.push('WARNING: after this change YOU COULD NOT WAKE ME AT ALL (no DM, no channel where I would hear you), and you could not undo it from Fluxer.')
+    }
+    const widens = widenedSettings(current, next).length > 0
     return [
-      'Fluxer bot: an agent working from your message asks to WIDEN who can wake me.',
+      `Fluxer bot: an agent working from your message asks to ${widens ? 'WIDEN' : 'change'} who can wake me.`,
       ...lines,
       `React ${APPROVE} to apply or ${REJECT} to cancel. One use, valid 10 minutes. Nothing changes until you react.`
     ].join('\n')
@@ -195,14 +239,7 @@ export class AccessRequests {
 
   private async nameOf(key: AccessList, id: string): Promise<string> {
     const rest = this.context.rest()
-    const find = async <T>(run: () => Promise<T>): Promise<T | null> => {
-      try {
-        return await run()
-      } catch (error) {
-        if (error instanceof FluxerHttpError && (error.status === 403 || error.status === 404)) return null
-        throw error
-      }
-    }
+    const find = <T>(run: () => Promise<T>): Promise<T | null> => this.find(run)
     if (key === 'allowedChannels') {
       const channel = await find(() => rest.getChannel(id))
       return channel?.name ? `channel ${plain(channel.name)} (id ${id})` : `channel with unknown name (id ${id})`
@@ -251,12 +288,13 @@ export class AccessRequests {
       return 'The access settings changed since I asked. Nothing changed; ask again.'
     }
     try {
-      await this.context.save(request.patch)
+      await this.context.save(request.patch, request.before)
     } catch (error) {
+      if (error instanceof StaleAccess) return 'The access settings changed since I asked. Nothing changed; ask again.'
       this.context.log(`access request: saving failed: ${error instanceof Error ? error.message : String(error)}`)
-      return 'Saving the change failed. See the plugin log.'
+      return 'Saving the change failed, so nothing changed. See the plugin log.'
     }
-    this.context.log(`access widened with the approval of owner ${request.ownerId}`)
+    this.context.log(`access changed with the approval of owner ${request.ownerId}`)
     return `Applied: ${Object.keys(request.patch).join(', ')}.`
   }
 

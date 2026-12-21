@@ -6,7 +6,7 @@ import { homedir } from 'node:os'
 import { join, sep } from 'node:path'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import { accessOf, dmRefusal, widenedSettings, type AccessSettings } from './access'
-import { AccessRequests } from './access-requests'
+import { AccessRequests, StaleAccess } from './access-requests'
 import { classifyMessage, mayAsk, RecentIds, stripMention, type FilterConfig, type Wake } from './filter'
 import { FluxerGateway, realTimers, type GatewayState, type SocketFactory, type SocketLike, type Timers } from './fluxer/gateway'
 import {
@@ -19,7 +19,7 @@ import {
 import { realClock, SlidingWindow, type Clock } from './fluxer/rate-limit'
 import { FluxerHttpError, FluxerRest } from './fluxer/rest'
 import { emptyIdentity, manualStep, readOrcaBot, syncGuilds, type AppliedMap, type OrcaBotIdentity } from './identity'
-import {
+import { ChannelType,
   isDirectChannel,
   isThreadChannel,
   type FluxerChannel,
@@ -372,6 +372,7 @@ class FluxerPlugin {
   private stopped = false
   private readonly tools
   private readonly access: AccessRequests
+  private writes: Promise<unknown> = Promise.resolve()
 
   constructor(private readonly orca: OrcaWorkerApi) {
     const rest = (): FluxerRest => {
@@ -383,7 +384,7 @@ class FluxerPlugin {
     this.access = new AccessRequests({
       config: () => this.config,
       validate: (patch) => void this.validateConfig({ ...this.config, ...patch }),
-      save: (patch) => this.saveConfig(patch),
+      save: (patch, expected) => this.saveConfig(patch, expected),
       rest,
       botUserId: () => this.botUser?.id ?? null,
       now: () => runtime.clock.now(),
@@ -432,7 +433,7 @@ class FluxerPlugin {
   /** Where fluxer_post may post: a DM only with people the bot may DM, every one of them. */
   private async postTarget(
     rest: FluxerRest,
-    to: { userId: string } | { channelId: string }
+    to: { userId: string } | { channelId: string; refuseGroup?: boolean }
   ): Promise<{ channelId: string; warning?: string }> {
     let channelId: string
     let recipients: string[]
@@ -455,6 +456,9 @@ class FluxerPlugin {
       }
       this.rememberChannels([channel])
       if (!isDirectChannel(channel.type)) return { channelId }
+      if (to.refuseGroup && channel.type === ChannelType.GroupDM) {
+        throw new Error('The bot does not edit messages or add reactions in a group DM')
+      }
       recipients = (channel.recipients ?? []).map((user) => user.id).filter((id) => id !== this.botUser?.id)
       if (recipients.length === 0) {
         throw new Error('Fluxer did not say who is in this DM, so the bot does not post there. Use user_id.')
@@ -964,12 +968,14 @@ class FluxerPlugin {
     const previousOwners = this.config.ownerUsers
     const add = (list: string[]): string[] => [...new Set([...list, author.id])]
     try {
-      this.config = this.validateConfig({
-        ...this.config,
-        ownerUsers: add(this.config.ownerUsers),
-        dmAllowedUsers: add(this.config.dmAllowedUsers),
-        respondToDMs: true
-      })
+      await this.writeConfig((current) =>
+        this.validateConfig({
+          ...current,
+          ownerUsers: add(current.ownerUsers),
+          dmAllowedUsers: add(current.dmAllowedUsers),
+          respondToDMs: true
+        })
+      )
     } catch (error) {
       this.orca.log(`owner pairing failed: ${describe(error)}`)
       this.publish()
@@ -977,7 +983,6 @@ class FluxerPlugin {
       return true
     }
     this.ownerNames = { ...this.ownerNames, [author.id]: author.username }
-    await this.orca.storage.set(KEY.config, this.config)
     await this.orca.storage.set(KEY.ownerNames, this.ownerNames)
     this.orca.log(`owner paired: ${author.username} (${author.id})`)
     await this.react(message.channel_id, message.id, DONE)
@@ -1545,6 +1550,8 @@ class FluxerPlugin {
     this.access.clear()
     this.ownerNames = {}
     removed.push('settings (server, webhook URL, Orca bot, DM and channel lists)')
+    // A write still on its way must not bring the old settings back.
+    await this.writes
     this.config = DEFAULT_CONFIG
     for (const key of [KEY.config, KEY.ownerNames, KEY.followed, KEY.identity]) {
       await this.orca.storage.delete(key)
@@ -1651,12 +1658,27 @@ class FluxerPlugin {
     }
   }
 
-  private async saveConfig(input: Partial<FluxerConfig>): Promise<FluxerState> {
-    const previous = this.config
-    const next = this.validateConfig({ ...previous, ...input })
-    this.config = next
+  /** One write at a time, and the config in memory changes only once it is stored. */
+  private writeConfig(build: (current: FluxerConfig) => FluxerConfig): Promise<void> {
+    const write = this.writes.then(async () => {
+      const next = build(this.config)
+      await this.orca.storage.set(KEY.config, next)
+      this.config = next
+    })
+    this.writes = write.catch(() => undefined)
+    return write
+  }
+
+  /** `expected`: the access settings the change was worked out from; any others refuse it. */
+  private async saveConfig(input: Partial<FluxerConfig>, expected?: string): Promise<FluxerState> {
+    let previous = this.config
+    await this.writeConfig((current) => {
+      if (expected !== undefined && JSON.stringify(accessOf(current)) !== expected) throw new StaleAccess()
+      previous = current
+      return this.validateConfig({ ...current, ...input })
+    })
+    const next = this.config
     if (next.serverUrl !== previous.serverUrl) this.access.clear()
-    await this.orca.storage.set(KEY.config, next)
     if (next.serverUrl !== previous.serverUrl && this.token) {
       void this.connect()
     } else if (next.orcaBot !== previous.orcaBot || next.avatarPath !== previous.avatarPath) {

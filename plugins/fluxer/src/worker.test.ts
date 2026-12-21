@@ -167,7 +167,7 @@ const reactions = (requests: Request[]): string[] =>
 
 let mounted: TestWorker | null = null
 
-async function start(options: { config?: Record<string, unknown>; token?: string; secret?: string; keepSetupDir?: boolean; downloads?: string } = {}) {
+async function start(options: { config?: Record<string, unknown>; token?: string; secret?: string; keepSetupDir?: boolean; downloads?: string; results?: Record<string, unknown> } = {}) {
   if (!options.keepSetupDir || setupDir === '') {
     setupDir = join(await mkdtemp(join(tmpdir(), 'fluxer-setupdir-')), 'fluxer')
   }
@@ -182,7 +182,8 @@ async function start(options: { config?: Record<string, unknown>; token?: string
       'secrets.protection': { status: 'os-keyring' },
       'agent.launch': { terminalId: 'term-1' },
       'statusBar.update': { ok: true },
-      'notifications.show': { ok: true }
+      'notifications.show': { ok: true },
+      ...options.results
     }
   })
   mounted = await mountWorker(worker, { host })
@@ -1964,6 +1965,7 @@ function accessFluxer() {
   const sent: { id: string; channel: string; content: string }[] = []
   const opened: string[] = []
   const reacted: string[] = []
+  const edited: string[] = []
   const users: Record<string, { username: string; global_name: string | null; bot?: boolean }> = {
     '7': { username: 'sahip', global_name: null },
     '41': { username: 'isik.s', global_name: 'IŞIK Şahin' },
@@ -1987,7 +1989,16 @@ function accessFluxer() {
       reacted.push(decodeURIComponent(path))
       return new Response(null, { status: 204 })
     }
+    const one = /^\/channels\/(\d+)\/messages\/(\d+)$/.exec(path)
+    if (one && (method === 'GET' || method === 'PATCH')) {
+      if (method === 'PATCH') edited.push(one[1]!)
+      return Response.json({ id: one[2], channel_id: one[1], content: 'old', author: { id: '100' } })
+    }
     if (method !== 'GET') return null
+    if (path === '/channels/700' || path === '/channels/7041') {
+      return Response.json({ id: path.slice('/channels/'.length), type: 1, recipients: [user(path === '/channels/700' ? '7' : '41')] })
+    }
+    if (path === '/channels/300') return Response.json({ id: '300', type: 11, name: 'konu' })
     const single = /^\/users\/(\d+)$/.exec(path)
     if (single && users[single[1]!]) return Response.json(user(single[1]!))
     if (path === '/users/@me/guilds') return Response.json([{ id: '900', name: 'Ekip' }])
@@ -2007,13 +2018,14 @@ function accessFluxer() {
     if (path === '/channels/200') return Response.json({ id: '200', type: 0, name: 'ışık-odası' })
     return null
   }
-  return { sent, opened, reacted }
+  return { sent, opened, reacted, edited }
 }
 
-async function withAccess(config: Record<string, unknown> = {}) {
+async function withAccess(config: Record<string, unknown> = {}, results: Record<string, unknown> = {}) {
   const fluxer = accessFluxer()
   const started = await start({
     token: FAKE_TOKEN,
+    results,
     config: {
       trigger: 'agent',
       workspaceId: 'ws-1',
@@ -2210,5 +2222,73 @@ describe('fluxer_lookup', () => {
     const listed = JSON.parse((await t.call('fluxer_lookup', { query: 'sahin', kind: 'user' })).text)
     assert.equal(listed.users[0].can_dm, true)
     assert.equal((await t.call('fluxer_lookup', { query: 'i' })).isError, true)
+  })
+})
+
+describe('changing what was already sent', () => {
+  const edit = (channel: string) => ({ channel_id: channel, message_id: '400', content: 'new text' })
+
+  test('fluxer_edit and fluxer_react follow the DM rule of a new message', async () => {
+    const t = await withAccess({ dmAllowedUsers: ['41', '42'] })
+    for (const channel of ['200', '700', '7041']) {
+      const result = await t.call('fluxer_edit', edit(channel))
+      assert.equal(result.isError, false, result.text)
+    }
+    assert.deepEqual(t.edited, ['200', '700', '7041'])
+
+    // A group DM, everyone listed included.
+    assert.match((await t.call('fluxer_edit', edit('7099'))).text, /group DM/)
+    await t.set({ remove: { dmAllowedUsers: ['41'] } })
+    assert.match((await t.call('fluxer_edit', edit('7041'))).text, /not on the DM list/)
+    await t.set({ add: { blockedUsers: ['41'] } })
+    assert.match((await t.call('fluxer_edit', edit('7041'))).text, /blocked/)
+    const reaction = await t.call('fluxer_react', { channel_id: '7041', message_id: '400', emoji: '👍' })
+    assert.equal(reaction.isError, true)
+    assert.equal(t.edited.length, 3)
+    assert.equal(t.reacted.length, 0)
+    // Taking a reaction back sends nothing new.
+    const removed = await t.call('fluxer_react', { channel_id: '7041', message_id: '400', emoji: '👍', remove: true })
+    assert.equal(removed.isError, false, removed.text)
+  })
+})
+
+describe('narrowing that would lock the owner out', () => {
+  test('waits for the ✅ and says so', async () => {
+    const t = await withAccess()
+    const result = await t.set({ respondToDMs: false, add: { allowedChannels: ['999'] } })
+    assert.match(result.text, /"locks_owner_out": true/)
+    assert.deepEqual([(await t.access()).respondToDMs, (await t.access()).allowedChannels], [true, []])
+    assert.match(t.sent[0]!.content, /YOU COULD NOT WAKE ME AT ALL/)
+    t.react(t.sent[0]!.id, '7')
+    await until(() => t.sent.length === 2, 'the outcome')
+    assert.deepEqual([(await t.access()).respondToDMs, (await t.access()).allowedChannels], [false, ['999']])
+  })
+
+  test('counts threads only, and applies at once while a way is left', async () => {
+    const t = await withAccess({ onlyInThreads: true })
+    assert.match((await t.set({ respondToDMs: false, add: { allowedChannels: ['200'] } })).text, /waiting_for_owner/)
+    const left = await t.set({ respondToDMs: false, add: { allowedChannels: ['200', '300'] } })
+    assert.match(left.text, /"changed": true/)
+    assert.deepEqual((await t.access()).allowedChannels, ['200', '300'])
+  })
+})
+
+describe('a setting that cannot be stored', () => {
+  test('stays as it was, and the owner is told the truth', async () => {
+    let full = false
+    const t = await withAccess({}, {
+      'storage.set': (params: { key: string }) => {
+        if (full && params.key === 'config') throw new Error('disk full')
+        return { ok: true }
+      }
+    })
+    await t.set({ add: { dmAllowedUsers: ['42'] } })
+    full = true
+    assert.equal((await t.set({ add: { blockedUsers: ['42'] } })).isError, true)
+    t.react(t.sent[0]!.id, '7')
+    await until(() => t.sent.length === 2, 'the outcome')
+    assert.match(t.sent[1]!.content, /nothing changed/)
+    const now = await t.access()
+    assert.deepEqual([now.blockedUsers, now.dmAllowedUsers], [[], ['41']])
   })
 })
