@@ -125,7 +125,22 @@ Bot şu durumlarda Orca botunu uyandırır: bottan bahsedildiğinde, botun mesaj
 - **`webhook.call` ve Orca Cloud:** Uyandırma Orca Cloud üzerinden gider. Her isteğin gövdesi (Fluxer mesajı ve yazarı) bulutta 7 gün tutulur. Bunu istemiyorsanız panelden `agent.launch` yolunu seçin; o yol bu bilgisayarda sade bir ajan başlatır, bir Orca botu değil.
 - Ajana yanıtını `fluxer_post` ile `reply_to` vererek aynı konuya yazması söylenir. 👀 iletildiğini, ✅ yanıtlandığını gösterir.
 
-Ajan araçları: `fluxer_find`, `fluxer_read`, `fluxer_post` (konu açma, 4000 karakterde bölme, en çok 10 MB dosya), `fluxer_react`, `fluxer_edit` ve `fluxer_delete` (yalnız botun kendi mesajları), `fluxer_leave_thread`.
+- **Yazıyor göstergesi (0.4.0):** Bot uyandıktan sonra ajan yanıtlayana kadar (en çok 10 dakika) kanalda "yazıyor…" gösterir; `agent.launch` yolunda ajan bitince, `webhook.call` yolunda botun `fluxer_post` yanıtıyla kesilir.
+- **Seçenekler (0.4.0):** Fluxer mesajlarında düğme yoktur. `fluxer_post`'a `choices` verilirse bot mesajın altına 1️⃣…5️⃣ tepkilerini koyar; izinli biri birine tıklayınca ajan, seçeneğin metniyle (`kind: "choice"`) uyandırılır. Mesaj başına ilk tıklama sayılır; teklif 1 saat geçerlidir.
+
+Ajan araçları: `fluxer_find`, `fluxer_read`, `fluxer_post` (konu açma, 4000 karakterde bölme, en çok 10 MB dosya, `embeds` ile kart, `choices` ile tepki seçenekleri), `fluxer_download` (mesajın eklerini bu bilgisayara kaydeder, dosya başına 25 MB; yalnız mesajın kendi ekleri), `fluxer_react`, `fluxer_edit` ve `fluxer_delete` (yalnız botun kendi mesajları), `fluxer_leave_thread`.
+
+### Slack / Discord ile karşılaştırma
+
+| Orca'da Slack/Discord | Fluxer eklentisinde |
+| --- | --- |
+| Bahsetme, DM, yanıt, takip edilen konu uyandırır | Aynı (`kind`: mention, dm, reply, thread) |
+| "Yazıyor…" göstergesi | Var (0.4.0) |
+| Kart (`--card-file`) | `fluxer_post` `embeds` |
+| Düğmeli seçenek (`--choice`) | Düğme yok; `choices` ile sayı tepkileri |
+| Dosya gönderme / indirme | `fluxer_post` `files`, `fluxer_download` |
+| 👀 / ✅ tepkileri, konudan ayrılma | Aynı (`fluxer_leave_thread`) |
+| `orca bot reply`, otomasyon tetikleyicisi, bot ekranları | Eklentiyle olmaz; Orca çekirdeği gerekir |
 
 ## Güvenlik
 
@@ -171,6 +186,7 @@ Eklenti `@fluxerjs/core` yerine kendi küçük istemcisini kullanır: Node 22'ni
 
 ## Bilinen sınırlar
 
+- Fluxer'ın mesaj API'sinde düğme (components) yoktur; seçenekler tepkilerle sunulur. Mesaj düzenleme ve silme olayları ajanı uyandırmaz.
 - MCP portu 39271 sabittir; çakışırsa sunucu başlamaz.
 - Orca masaüstü uygulaması uzak sunucudaki eklentinin panelini göstermez ([docs/upstream-issue-draft.md](docs/upstream-issue-draft.md)); kurulum bu yüzden `fluxer-setup` ile yapılır.
 - Kurulum kodu dosyası Orca kullanıcısıyla aynı işletim sistemi kullanıcısı olarak çalışan her süreç tarafından okunabilir; kabuk erişimi olan bir ajan da buna dahildir. Böyle bir ajan ayarları değiştirebilir ya da sahipsiz bir botta ilk sahip kodunu üretebilir; sahip olmak için yine de kodun Fluxer'dan gönderilmesi gerekir. Sahip varken sahip listesine dokunamaz.

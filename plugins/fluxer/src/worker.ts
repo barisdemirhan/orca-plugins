@@ -2,10 +2,10 @@
 // replies and followed threads, and serves the Fluxer MCP tools on 127.0.0.1.
 import { createHash, randomBytes, randomInt } from 'node:crypto'
 import { chmod, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
-import { classifyMessage, RecentIds, stripMention, type FilterConfig } from './filter'
+import { classifyMessage, RecentIds, stripMention, type FilterConfig, type Wake } from './filter'
 import { FluxerGateway, realTimers, type GatewayState, type SocketFactory, type SocketLike, type Timers } from './fluxer/gateway'
 import {
   DEFAULT_SERVER_URL,
@@ -17,11 +17,18 @@ import {
 import { realClock, SlidingWindow, type Clock } from './fluxer/rate-limit'
 import { FluxerHttpError, FluxerRest } from './fluxer/rest'
 import { emptyIdentity, manualStep, readOrcaBot, syncGuilds, type AppliedMap, type OrcaBotIdentity } from './identity'
-import { isThreadChannel, type FluxerChannel, type FluxerUser, type MessageCreateEvent } from './fluxer/types'
+import {
+  isDirectChannel,
+  isThreadChannel,
+  type FluxerChannel,
+  type FluxerUser,
+  type MessageCreateEvent,
+  type ReactionEvent
+} from './fluxer/types'
 import { emptyOAuthState, OAuthServer, safeEqual, type HttpAnswer, type OAuthState } from './mcp/oauth'
 import { McpHttpServer } from './mcp/server'
 import { createAdminTools } from './mcp/admin'
-import { createTools, isAllowedUploadPath, MAX_FILE_BYTES } from './mcp/tools'
+import { CHOICE_EMOJIS, createTools, isAllowedUploadPath, MAX_FILE_BYTES } from './mcp/tools'
 import { BOT_PERMISSIONS, inviteUrl } from './permissions'
 import type {
   ConnectionState,
@@ -49,7 +56,7 @@ import {
 
 /** The manifest's `contributes.mcpServers` URL names this port; change both together. */
 export const MCP_PORT = 39271
-const VERSION = '0.3.0'
+const VERSION = '0.4.0'
 const OFFICIAL_ENDPOINTS: InstanceEndpoints = {
   api: 'https://fluxer.com/api',
   gateway: 'wss://gateway.fluxer.com'
@@ -76,6 +83,12 @@ const GRANT_TTL_MS = 10 * 60 * 1000
 const MAX_GRANTS = 100
 /** The owner code alone in a DM, or after the bot's mention: `ABCD-EFGH` or `ABCDEFGH`. */
 const OWNER_CODE_PATTERN = /^[A-HJ-NP-Z2-9]{4}-?[A-HJ-NP-Z2-9]{4}$/
+/** The typing indicator lasts ~10 s on Fluxer; it is renewed this often while an agent works. */
+const TYPING_INTERVAL_MS = 8_000
+const TYPING_MAX_MS = 10 * 60 * 1000
+const CHOICE_TTL_MS = 60 * 60 * 1000
+const MAX_CHOICES_TRACKED = 100
+const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
 const EYES = '👀'
 const DONE = '✅'
 const FAILED = '⚠️'
@@ -116,6 +129,10 @@ export type Runtime = {
   clock: Clock
   random: () => number
   readUpload: (path: string) => Promise<Uint8Array>
+  /** Fetches a Fluxer attachment and saves it; returns the path. */
+  saveDownload: (messageId: string, filename: string, data: Uint8Array) => Promise<string>
+  /** Where downloads go. */
+  downloadDir: string
   /** Where the Orca bots of this host live (`~/.orca/bots`). */
   orcaBotsDir: string
   /**
@@ -152,6 +169,14 @@ function defaultRuntime(): Runtime {
     clock: realClock,
     random: Math.random,
     readUpload,
+    downloadDir: join(tmpdir(), 'fluxer-downloads'),
+    saveDownload: async (messageId, filename, data) => {
+      const dir = join(runtime.downloadDir, messageId)
+      await mkdir(dir, { recursive: true, mode: 0o700 })
+      const path = join(dir, filename)
+      await writeFile(path, data, { mode: 0o600 })
+      return path
+    },
     orcaBotsDir: join(homedir(), '.orca', 'bots'),
     setupDir: join(homedir(), '.orca', 'fluxer')
   }
@@ -254,7 +279,11 @@ type Pending = {
   conversationId: string | null
   terminalId: string | null
   createdAt: number
+  /** False when the wake came from a click on the bot's own message: no 👀/✅ there. */
+  reactions: boolean
 }
+
+type ChoiceOffer = { channelId: string; labels: string[]; createdAt: number }
 
 class FluxerPlugin {
   private config: FluxerConfig = DEFAULT_CONFIG
@@ -286,6 +315,8 @@ class FluxerPlugin {
   private readonly wakeWindow = new SlidingWindow(WAKES_PER_MINUTE, 60_000)
   private inbox: WakeEvent[] = []
   private readonly pending = new Map<string, Pending>()
+  private readonly typingTimers = new Map<string, unknown>()
+  private readonly choices = new Map<string, ChoiceOffer>()
   private followed = new Set<string>()
   private readonly channelTypes = new Map<string, number>()
   private lastWake: LastWake | null = null
@@ -318,7 +349,9 @@ class FluxerPlugin {
       followThread: (threadId) => this.follow(threadId),
       leftThread: (threadId) => this.unfollow(threadId),
       isThread: (channelId) => isThreadChannel(this.channelTypes.get(channelId)),
-      readFile: (path) => runtime.readUpload(path)
+      readFile: (path) => runtime.readUpload(path),
+      choicesPosted: (channelId, messageId, labels) => this.offerChoices(channelId, messageId, labels),
+      saveAttachment: (messageId, filename, url) => this.saveAttachment(messageId, filename, url)
     }), ...adminTools]
   }
 
@@ -354,6 +387,7 @@ class FluxerPlugin {
     }
     this.identityPollTimer = null
     this.identityRetryTimer = null
+    for (const id of this.typingTimers.keys()) this.stopTyping(id)
     await this.voidSetupCode()
     this.setupSession = null
     this.disconnect()
@@ -510,6 +544,11 @@ class FluxerPlugin {
           this.orca.log(`message: ${describe(error)}`)
         )
         return
+      case 'MESSAGE_REACTION_ADD':
+        void this.onReaction(data as ReactionEvent).catch((error: unknown) =>
+          this.orca.log(`reaction: ${describe(error)}`)
+        )
+        return
       default:
         return
     }
@@ -547,6 +586,12 @@ class FluxerPlugin {
     if (!wake || !this.recent.add(message.id)) {
       return
     }
+    await this.dispatchWake(wake, true)
+  }
+
+  /** Rate-limits a wake, hands it to the agent and tracks it until the agent answers. */
+  private async dispatchWake(wake: Wake, reactToMessage: boolean): Promise<void> {
+    const message = wake.message
     const now = runtime.clock.now()
     if (this.wakeWindow.waitMs(now) > 0) {
       this.recordWake(wakeEvent(wake, this.config.serverUrl), false, `More than ${WAKES_PER_MINUTE} wakes a minute; skipped`)
@@ -573,12 +618,79 @@ class FluxerPlugin {
       channelId: message.channel_id,
       conversationId: inThread || wake.kind === 'dm' ? message.channel_id : null,
       terminalId: outcome.terminalId,
-      createdAt: now
+      createdAt: now,
+      reactions: reactToMessage
     })
-    if (this.config.reactions) {
+    if (this.config.reactions && reactToMessage) {
       await this.react(message.channel_id, message.id, EYES)
     }
     this.publish()
+  }
+
+  // ---- reaction choices ----
+
+  private offerChoices(channelId: string, messageId: string, labels: string[]): void {
+    const cutoff = runtime.clock.now() - CHOICE_TTL_MS
+    for (const [id, offer] of this.choices) {
+      if (offer.createdAt < cutoff || this.choices.size >= MAX_CHOICES_TRACKED) {
+        this.choices.delete(id)
+      }
+    }
+    this.choices.set(messageId, { channelId, labels, createdAt: runtime.clock.now() })
+  }
+
+  /** A click on 1️⃣…5️⃣ under a message the bot offered choices on wakes the agent with that option. */
+  private async onReaction(reaction: ReactionEvent): Promise<void> {
+    const bot = this.botUser
+    if (!bot || !reaction?.message_id || reaction.user_id === bot.id) {
+      return
+    }
+    const offer = this.choices.get(reaction.message_id)
+    if (!offer || offer.channelId !== reaction.channel_id) {
+      return
+    }
+    if (runtime.clock.now() - offer.createdAt > CHOICE_TTL_MS) {
+      this.choices.delete(reaction.message_id)
+      return
+    }
+    const index = CHOICE_EMOJIS.indexOf(reaction.emoji?.name)
+    const label = index >= 0 ? offer.labels[index] : undefined
+    if (label === undefined) {
+      return
+    }
+    const type = this.channelTypes.get(reaction.channel_id)
+    const config = this.filterConfig(bot)
+    const isDm = !reaction.guild_id && (type === undefined || isDirectChannel(type))
+    // Same rules as a message: who may wake the bot in a DM, and which channels it listens in.
+    if (isDm ? !config.respondToDMs || !config.dmAllowedUsers.has(reaction.user_id) : config.allowedChannels.size > 0 && !config.allowedChannels.has(reaction.channel_id)) {
+      return
+    }
+    if (!this.recent.add(`choice:${reaction.message_id}`)) {
+      return
+    }
+    this.choices.delete(reaction.message_id)
+    const message = {
+      id: reaction.message_id,
+      channel_id: reaction.channel_id,
+      guild_id: reaction.guild_id ?? undefined,
+      channel_type: type,
+      author: { id: reaction.user_id, username: this.ownerNames[reaction.user_id] ?? reaction.user_id },
+      content: label,
+      attachments: []
+    } as unknown as MessageCreateEvent
+    await this.dispatchWake({ kind: 'choice', message, text: label }, false)
+  }
+
+  private async saveAttachment(messageId: string, filename: string, url: string): Promise<string> {
+    const response = await runtime.fetch(url, { method: 'GET' })
+    if (!response.ok) {
+      throw new Error(`Downloading ${filename} failed: HTTP ${response.status}`)
+    }
+    const data = new Uint8Array(await response.arrayBuffer())
+    if (data.byteLength > MAX_DOWNLOAD_BYTES) {
+      throw new Error(`${filename} is larger than 25 MB`)
+    }
+    return runtime.saveDownload(messageId, filename, data)
   }
 
   private filterConfig(bot: FluxerUser): FilterConfig {
@@ -841,6 +953,30 @@ class FluxerPlugin {
       }
     }
     this.pending.set(entry.messageId, entry)
+    this.startTyping(entry.channelId, entry.messageId)
+  }
+
+  /** Shows "typing…" while the agent works; ends when the message is answered or after 10 minutes. */
+  private startTyping(channelId: string, messageId: string): void {
+    this.stopTyping(messageId)
+    const until = runtime.clock.now() + TYPING_MAX_MS
+    const tick = (): void => {
+      if (this.stopped || !this.pending.has(messageId) || runtime.clock.now() > until) {
+        this.typingTimers.delete(messageId)
+        return
+      }
+      void this.rest?.typing(channelId).catch(() => undefined)
+      this.typingTimers.set(messageId, runtime.timers.setTimeout(tick, TYPING_INTERVAL_MS))
+    }
+    tick()
+  }
+
+  private stopTyping(messageId: string): void {
+    const handle = this.typingTimers.get(messageId)
+    if (handle !== undefined) {
+      runtime.timers.clearTimeout(handle)
+      this.typingTimers.delete(messageId)
+    }
   }
 
   private onPosted(channelId: string, replyTo: string | null): void {
@@ -876,7 +1012,8 @@ class FluxerPlugin {
       return
     }
     this.pending.delete(messageId)
-    if (this.config.reactions) {
+    this.stopTyping(messageId)
+    if (this.config.reactions && pending.reactions) {
       await this.react(pending.channelId, messageId, EYES, true)
       await this.react(pending.channelId, messageId, emoji)
     }

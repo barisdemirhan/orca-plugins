@@ -42,8 +42,15 @@ function harness() {
   const requests: { method: string; path: string; body: unknown }[] = []
   const messages: Record<string, { id: string; channel_id: string; author: { id: string; username: string }; content: string }> = {
     '500': { id: '500', channel_id: '200', author: { id: BOT, username: 'orcabot' }, content: 'mine' },
-    '501': { id: '501', channel_id: '200', author: { id: '1', username: 'ayse' }, content: 'theirs' }
-  }
+    '501': { id: '501', channel_id: '200', author: { id: '1', username: 'ayse' }, content: 'theirs' },
+    '502': {
+      id: '502',
+      channel_id: '200',
+      author: { id: '1', username: 'ayse' },
+      content: 'file',
+      attachments: [{ id: '9', filename: 'rapor.pdf', url: 'https://cdn.example.test/rapor.pdf', size: 3 }]
+    }
+  } as Record<string, { id: string; channel_id: string; author: { id: string; username: string }; content: string; attachments?: unknown[] }>
   let nextId = 600
   const fetch: FetchLike = async (input, init) => {
     const method = init?.method ?? 'GET'
@@ -61,6 +68,9 @@ function harness() {
     if (single && method === 'DELETE') {
       return new Response(null, { status: 204 })
     }
+    if (/^\/channels\/200\/messages\/\d+\/reactions\/.+\/@me$/.test(path) && method === 'PUT') {
+      return new Response(null, { status: 204 })
+    }
     if (path === '/channels/200/messages' && method === 'POST') {
       nextId += 1
       return Response.json({ id: String(nextId), channel_id: '200', author: { id: BOT, username: 'orcabot' }, content: '' })
@@ -74,6 +84,8 @@ function harness() {
     clock: { now: () => 0, sleep: async () => {} }
   })
   const posted: { channelId: string; replyTo: string | null; ids: string[] }[] = []
+  const offers: { channelId: string; messageId: string; labels: string[] }[] = []
+  const saved: { messageId: string; filename: string; url: string }[] = []
   const context: ToolContext = {
     rest: () => rest,
     botUserId: () => BOT,
@@ -84,12 +96,17 @@ function harness() {
     isThread: () => false,
     readFile: async () => {
       throw new Error('readFile must not be reached')
+    },
+    choicesPosted: (channelId, messageId, labels) => offers.push({ channelId, messageId, labels }),
+    saveAttachment: async (messageId, filename, url) => {
+      saved.push({ messageId, filename, url })
+      return `/tmp/fluxer-downloads/${messageId}/${filename}`
     }
   }
   const tools = createTools(context)
   const tool = (name: string) => tools.find((entry) => entry.name === name)!
   const run = (name: string, args: Record<string, unknown>) => tool(name).call(args, new AbortController().signal, { session: 'test' })
-  return { run, requests, posted }
+  return { run, requests, posted, offers, saved }
 }
 
 describe('Fluxer tools', () => {
@@ -130,5 +147,43 @@ describe('Fluxer tools', () => {
     await assert.rejects(run('fluxer_post', { channel_id: '200', files: [{ path: 'notes.txt' }] }), /Refusing notes\.txt/)
     await assert.rejects(run('fluxer_post', { channel_id: '200', files: [{ path: '/Users/test/.ssh/id_rsa' }] }), /Refusing/)
     assert.equal(requests.length, 0)
+  })
+
+  test('fluxer_post sends embeds on the last piece and validates them', async () => {
+    const { run, requests } = harness()
+    await run('fluxer_post', {
+      channel_id: '200',
+      content: 'Rapor',
+      embeds: [{ title: 'Durum', color: 0x2ecc71, fields: [{ name: 'Test', value: 'geçti', inline: true }], footer: { text: 'orca' } }]
+    })
+    const body = requests[0]!.body as { embeds: { title: string; color: number; fields: unknown[] }[] }
+    assert.equal(body.embeds[0]!.title, 'Durum')
+    assert.equal(body.embeds[0]!.color, 0x2ecc71)
+    assert.equal(body.embeds[0]!.fields.length, 1)
+    await run('fluxer_post', { channel_id: '200', embeds: [{ description: 'yalnız kart' }] })
+    await assert.rejects(run('fluxer_post', { channel_id: '200', embeds: [{ title: 'x'.repeat(257) }] }), /title is longer than 256/)
+    await assert.rejects(run('fluxer_post', { channel_id: '200', embeds: [{ color: -1 }] }), /color/)
+    await assert.rejects(run('fluxer_post', { channel_id: '200', embeds: [{ url: 'javascript:alert(1)' }] }), /http/)
+    await assert.rejects(run('fluxer_post', { channel_id: '200', embeds: [{}] }), /empty/)
+  })
+
+  test('fluxer_post choices add number reactions to the last message and register the offer', async () => {
+    const { run, requests, offers } = harness()
+    await run('fluxer_post', { channel_id: '200', content: 'Hangisi?', choices: ['Evet', 'Hayır'] })
+    assert.deepEqual(
+      requests.map((entry) => `${entry.method} ${decodeURIComponent(entry.path)}`),
+      ['POST /channels/200/messages', 'PUT /channels/200/messages/601/reactions/1️⃣/@me', 'PUT /channels/200/messages/601/reactions/2️⃣/@me']
+    )
+    assert.deepEqual(offers, [{ channelId: '200', messageId: '601', labels: ['Evet', 'Hayır'] }])
+    await assert.rejects(run('fluxer_post', { channel_id: '200', content: 'x', choices: ['1', '2', '3', '4', '5', '6'] }), /at most 5/)
+  })
+
+  test('fluxer_download saves only the attachments of the given message', async () => {
+    const { run, saved } = harness()
+    const result = JSON.parse((await run('fluxer_download', { channel_id: '200', message_id: '502' })).text)
+    assert.deepEqual(saved, [{ messageId: '502', filename: 'rapor.pdf', url: 'https://cdn.example.test/rapor.pdf' }])
+    assert.equal(result.files[0].path, '/tmp/fluxer-downloads/502/rapor.pdf')
+    await assert.rejects(run('fluxer_download', { channel_id: '200', message_id: '501' }), /no attachments/)
+    await assert.rejects(run('fluxer_download', { channel_id: '200', message_id: '502', filename: 'baska.png' }), /No attachment named/)
   })
 })

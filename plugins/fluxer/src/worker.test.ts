@@ -79,7 +79,7 @@ function fakeNetwork() {
     if (input === `${SERVER}/api/v1/applications/@me`) {
       return Response.json({ id: APP_ID, name: 'Hoshi' })
     }
-    if (url.pathname.includes('/reactions/')) {
+    if (url.pathname.includes('/reactions/') || url.pathname.endsWith('/typing')) {
       return new Response(null, { status: 204 })
     }
     if (input === WEBHOOK) {
@@ -113,7 +113,8 @@ function fakeNetwork() {
     clock: { now: () => NOW + slept + skew, sleep: async (ms) => void (slept += Math.max(1, ms)) },
     random: () => 0.5,
     orcaBotsDir: botsDir,
-    setupDir
+    setupDir,
+    downloadDir: join(setupDir, 'downloads')
   })
   return { requests, sockets }
 }
@@ -1485,5 +1486,128 @@ describe('MCP sessions', () => {
     assert.match(forged.text, /Unknown MCP session/)
     // No session id at all is still allowed (the caller is then its bearer token).
     assert.equal((await callTool(w, bearer, 'fluxer_find', {})).status, 200)
+  })
+})
+
+describe('typing, choices and downloads', () => {
+  const typingCalls = (requests: Request[]): number => requests.filter((request) => request.url.endsWith('/channels/200/typing')).length
+  const firstTimer = (ms: number) => scheduled.find((timer) => timer.ms === ms)
+
+  test('a wake shows typing, renews it every 8 s, and stops when the agent is done', async () => {
+    const { worker: w, requests, sockets } = await start({
+      token: 'test-token',
+      config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude' }
+    })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: mention })
+    await until(() => typingCalls(requests) === 1, 'the first typing call')
+    const renew = firstTimer(8000)
+    assert.ok(renew, 'typing renews itself')
+    scheduled = scheduled.filter((timer) => timer !== renew)
+    renew.fn()
+    await until(() => typingCalls(requests) === 2, 'the renewed typing call')
+
+    await w.emit('agent.status.changed', {
+      workspaceId: 'ws-1',
+      paneKey: 'pane-1',
+      terminalId: 'term-1',
+      state: 'done',
+      receivedAt: NOW,
+      mainAgent: { state: 'done', outcome: 'success', stateStartedAt: NOW }
+    })
+    await until(() => reactions(requests).some((line) => line.includes('✅')), 'the done reaction')
+    assert.equal(firstTimer(8000), undefined, 'no typing timer is left')
+    assert.equal(typingCalls(requests), 2)
+  })
+
+  test('a click on a choice wakes the agent with that option; a second click and the bot itself do not', async () => {
+    const { worker: w, requests, sockets } = await start({
+      token: FAKE_TOKEN,
+      config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude', reactions: false }
+    })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    routes = (url, method) =>
+      method === 'POST' && url.pathname === '/api/v1/channels/200/messages'
+        ? Response.json({ id: '700', channel_id: '200', author: { id: '100', username: 'orcabot' }, content: 'Hangisi?' })
+        : null
+    const bearer = await mcpBearer(w)
+    const posted = await callTool(w, bearer, 'fluxer_post', { channel_id: '200', content: 'Hangisi?', choices: ['Evet', 'Hayır'] })
+    assert.equal(posted.isError, false)
+    assert.deepEqual(reactions(requests), [
+      'PUT /api/v1/channels/200/messages/700/reactions/1️⃣/@me',
+      'PUT /api/v1/channels/200/messages/700/reactions/2️⃣/@me'
+    ])
+
+    const click = (userId: string, name: string, s: number) =>
+      sockets[0]!.server({
+        op: 0,
+        t: 'MESSAGE_REACTION_ADD',
+        s,
+        d: { channel_id: '200', message_id: '700', guild_id: '900', user_id: userId, emoji: { name } }
+      })
+    click('100', '1️⃣', 3)
+    click('1', '🎉', 4)
+    click('1', '2️⃣', 5)
+    await until(() => prompts(w).length === 1, 'the choice wake')
+    click('2', '1️⃣', 6)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(prompts(w).length, 1)
+    assert.match(prompts(w)[0]!, /"kind": "choice"/)
+    assert.match(prompts(w)[0]!, /"text": "Hayır"/)
+    assert.match(prompts(w)[0]!, /"message_id": "700"/)
+    assert.match(prompts(w)[0]!, /"id": "1"/)
+  })
+
+  test('a choice in a channel the bot is not allowed in does not wake the agent', async () => {
+    const { worker: w, sockets } = await start({
+      token: FAKE_TOKEN,
+      config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude', reactions: false, allowedChannels: ['200'] }
+    })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    routes = (url, method) =>
+      method === 'POST' && url.pathname === '/api/v1/channels/300/messages'
+        ? Response.json({ id: '710', channel_id: '300', author: { id: '100', username: 'orcabot' }, content: 'x' })
+        : null
+    const bearer = await mcpBearer(w)
+    await callTool(w, bearer, 'fluxer_post', { channel_id: '300', content: 'x', choices: ['a'] })
+    sockets[0]!.server({
+      op: 0,
+      t: 'MESSAGE_REACTION_ADD',
+      s: 3,
+      d: { channel_id: '300', message_id: '710', guild_id: '900', user_id: '1', emoji: { name: '1️⃣' } }
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(prompts(w).length, 0)
+  })
+
+  test('fluxer_download saves the message attachments under the download folder', async () => {
+    const { worker: w, sockets } = await start({ token: FAKE_TOKEN })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    routes = (url, method) => {
+      if (method === 'GET' && url.pathname === '/api/v1/channels/200/messages/400') {
+        return Response.json({
+          id: '400',
+          channel_id: '200',
+          author: { id: '1', username: 'ayse' },
+          content: 'bak',
+          attachments: [{ id: '9', filename: '../evil.txt', url: 'https://cdn.example.test/a/evil.txt', size: 3 }]
+        })
+      }
+      if (url.hostname === 'cdn.example.test') {
+        return new Response('abc')
+      }
+      return null
+    }
+    const bearer = await mcpBearer(w)
+    const result = await callTool(w, bearer, 'fluxer_download', { channel_id: '200', message_id: '400' })
+    assert.equal(result.isError, false)
+    const path = (JSON.parse(result.text) as { files: { path: string }[] }).files[0]!.path
+    assert.equal(path.startsWith(join(setupDir, 'downloads', '400')), true)
+    assert.equal(path.includes('..'), false)
+    assert.equal(await readFile(path, 'utf8'), 'abc')
   })
 })

@@ -20,6 +20,20 @@ export class FluxerHttpError extends Error {
   }
 }
 
+/** Fluxer's RichEmbedRequest (title ≤256, description ≤4096, ≤25 fields, color 0–0xFFFFFF). */
+export type RichEmbed = {
+  title?: string
+  description?: string
+  url?: string
+  color?: number
+  timestamp?: string
+  author?: { name: string; url?: string; icon_url?: string }
+  footer?: { text: string; icon_url?: string }
+  image?: { url: string; description?: string }
+  thumbnail?: { url: string; description?: string }
+  fields?: { name: string; value: string; inline?: boolean }[]
+}
+
 export type UploadFile = { filename: string; data: Uint8Array; contentType?: string }
 
 export type RequestOptions = {
@@ -149,7 +163,13 @@ export class FluxerRest {
 
   createMessage(
     channelId: string,
-    message: { content?: string; replyTo?: string; nonce?: string; files?: UploadFile[] }
+    message: {
+      content?: string
+      replyTo?: string
+      nonce?: string
+      files?: UploadFile[]
+      embeds?: RichEmbed[]
+    }
   ): Promise<FluxerMessage> {
     const nonce = message.nonce ?? createNonce()
     const body: Record<string, unknown> = {
@@ -160,6 +180,7 @@ export class FluxerRest {
     if (message.replyTo) {
       body.message_reference = { message_id: message.replyTo, channel_id: channelId }
     }
+    if (message.embeds?.length) body.embeds = message.embeds
     if (message.files?.length) {
       body.attachments = message.files.map((file, index) => ({ id: index, filename: file.filename }))
     }
@@ -168,6 +189,11 @@ export class FluxerRest {
       files: message.files,
       idempotent: true
     })
+  }
+
+  /** Shows the bot's "typing…" indicator in a channel for ~10 seconds. */
+  typing(channelId: string): Promise<null> {
+    return this.request('POST', `/channels/${channelId}/typing`)
   }
 
   editMessage(channelId: string, messageId: string, content: string): Promise<FluxerMessage> {

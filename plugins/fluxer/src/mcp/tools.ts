@@ -1,5 +1,5 @@
 // The Fluxer tools agents call through the plugin's MCP server.
-import type { FluxerRest, UploadFile } from '../fluxer/rest'
+import type { FluxerRest, RichEmbed, UploadFile } from '../fluxer/rest'
 import type { FluxerMessage } from '../fluxer/types'
 import type { WakeEvent } from '../triggers'
 import type { McpTool, ToolResult } from './server'
@@ -8,6 +8,10 @@ export const MAX_MESSAGE_LENGTH = 4000
 export const MAX_FILE_BYTES = 10 * 1024 * 1024
 const MAX_FILES = 10
 const FIND_SCAN_LIMIT = 300
+const MAX_EMBEDS = 10
+export const MAX_CHOICES = 5
+/** Reactions that stand for choices, in order: Fluxer messages have no buttons. */
+export const CHOICE_EMOJIS = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣']
 
 export type ToolContext = {
   /** The REST client; throws when the bot is not connected. */
@@ -22,6 +26,10 @@ export type ToolContext = {
   leftThread(threadId: string): void
   isThread(channelId: string): boolean
   readFile(path: string): Promise<Uint8Array>
+  /** The bot offered `labels` as reaction choices on `messageId`; a click on one wakes the agent. */
+  choicesPosted(channelId: string, messageId: string, labels: string[]): void
+  /** Downloads an attachment the message carries (url taken from the message) and returns the saved path. */
+  saveAttachment(messageId: string, filename: string, url: string): Promise<string>
 }
 
 const SNOWFLAKE = { type: 'string', pattern: '^[0-9]{1,20}$' }
@@ -165,6 +173,90 @@ async function loadFiles(raw: unknown, context: ToolContext): Promise<UploadFile
   return files
 }
 
+function text(value: unknown, max: number, label: string): string | undefined {
+  if (value === undefined || value === null || value === '') {
+    return undefined
+  }
+  if (typeof value !== 'string') {
+    throw new Error(`${label} must be a string`)
+  }
+  if (value.length > max) {
+    throw new Error(`${label} is longer than ${max} characters`)
+  }
+  return value
+}
+
+function httpUrl(value: unknown, label: string): string | undefined {
+  const url = text(value, 2048, label)
+  if (url !== undefined && !/^https?:\/\//i.test(url)) {
+    throw new Error(`${label} must be an http(s) URL`)
+  }
+  return url
+}
+
+function parseEmbeds(raw: unknown): RichEmbed[] {
+  if (raw === undefined || raw === null) {
+    return []
+  }
+  if (!Array.isArray(raw) || raw.length > MAX_EMBEDS) {
+    throw new Error(`embeds must be a list of at most ${MAX_EMBEDS}`)
+  }
+  return (raw as Record<string, unknown>[]).map((entry, index) => {
+    const at = `embeds[${index}]`
+    const embed: RichEmbed = {}
+    const title = text(entry.title, 256, `${at}.title`)
+    const description = text(entry.description, 4096, `${at}.description`)
+    if (title) embed.title = title
+    if (description) embed.description = description
+    const url = httpUrl(entry.url, `${at}.url`)
+    if (url) embed.url = url
+    if (entry.color !== undefined) {
+      if (!Number.isInteger(entry.color) || (entry.color as number) < 0 || (entry.color as number) > 0xffffff) {
+        throw new Error(`${at}.color must be an integer from 0 to 16777215`)
+      }
+      embed.color = entry.color as number
+    }
+    const footer = text((entry.footer as Record<string, unknown> | undefined)?.text, 2048, `${at}.footer.text`)
+    if (footer) embed.footer = { text: footer }
+    const image = httpUrl((entry.image as Record<string, unknown> | undefined)?.url, `${at}.image.url`)
+    if (image) embed.image = { url: image }
+    const thumbnail = httpUrl((entry.thumbnail as Record<string, unknown> | undefined)?.url, `${at}.thumbnail.url`)
+    if (thumbnail) embed.thumbnail = { url: thumbnail }
+    if (entry.fields !== undefined) {
+      if (!Array.isArray(entry.fields) || entry.fields.length > 25) {
+        throw new Error(`${at}.fields must be a list of at most 25`)
+      }
+      embed.fields = (entry.fields as Record<string, unknown>[]).map((field, i) => ({
+        name: text(field.name, 256, `${at}.fields[${i}].name`) ?? '\u200b',
+        value: text(field.value, 1024, `${at}.fields[${i}].value`) ?? '\u200b',
+        ...(field.inline === true ? { inline: true } : {})
+      }))
+    }
+    if (Object.keys(embed).length === 0) {
+      throw new Error(`${at} is empty`)
+    }
+    return embed
+  })
+}
+
+function parseChoices(raw: unknown): string[] {
+  if (raw === undefined || raw === null) {
+    return []
+  }
+  if (!Array.isArray(raw) || raw.length > MAX_CHOICES || raw.some((item) => typeof item !== 'string' || item.trim() === '')) {
+    throw new Error(`choices must be a list of at most ${MAX_CHOICES} non-empty strings`)
+  }
+  return (raw as string[]).map((item) => item.trim().slice(0, 100))
+}
+
+function safeFilename(name: string): string {
+  const cleaned = [...name]
+    .map((char) => (char === '/' || char === '\\' || char.charCodeAt(0) < 32 ? '_' : char))
+    .join('')
+    .replace(/^\.+/, '_')
+  return cleaned === '' ? 'attachment' : cleaned.slice(0, 120)
+}
+
 async function ownMessage(
   context: ToolContext,
   channelId: string,
@@ -269,7 +361,7 @@ export function createTools(context: ToolContext): McpTool[] {
       name: 'fluxer_post',
       title: 'Post to Fluxer',
       description:
-        'Posts a message as the bot. Use reply_to to answer a message in a channel; inside a thread, post to the thread id. thread_name with reply_to starts a thread from that message and posts there. Text over 4000 characters is split. Files: absolute path or content_base64, 10 MB each, at most 10.',
+        'Posts a message as the bot. Use reply_to to answer a message in a channel; inside a thread, post to the thread id. thread_name with reply_to starts a thread from that message and posts there. Text over 4000 characters is split. Files: absolute path or content_base64, 10 MB each, at most 10. embeds: rich cards (title, description, color, fields, footer, image). choices: up to 5 options shown as number reactions; when a person clicks one the agent is woken with that option as the message text (Fluxer has no buttons).',
       inputSchema: {
         type: 'object',
         required: ['channel_id'],
@@ -278,6 +370,18 @@ export function createTools(context: ToolContext): McpTool[] {
           content: { type: 'string' },
           reply_to: { ...SNOWFLAKE, description: 'Message to reply to' },
           thread_name: { type: 'string', maxLength: 100, description: 'Start a thread from reply_to' },
+          embeds: {
+            type: 'array',
+            maxItems: MAX_EMBEDS,
+            description: 'Rich cards: {title, description, url, color (integer), fields [{name, value, inline}], footer {text}, image {url}, thumbnail {url}}',
+            items: { type: 'object' }
+          },
+          choices: {
+            type: 'array',
+            maxItems: MAX_CHOICES,
+            items: { type: 'string', maxLength: 100 },
+            description: 'Options offered as 1️⃣…5️⃣ reactions on the (last) message'
+          },
           files: {
             type: 'array',
             maxItems: MAX_FILES,
@@ -300,8 +404,10 @@ export function createTools(context: ToolContext): McpTool[] {
         const threadName = str(args, 'thread_name')
         const content = str(args, 'content') ?? ''
         const files = await loadFiles(args.files, context)
-        if (content.trim() === '' && files.length === 0) {
-          throw new Error('content or files is required')
+        const embeds = parseEmbeds(args.embeds)
+        const choices = parseChoices(args.choices)
+        if (content.trim() === '' && files.length === 0 && embeds.length === 0) {
+          throw new Error('content, embeds or files is required')
         }
         const rest = context.rest()
         let target = channelId
@@ -322,9 +428,17 @@ export function createTools(context: ToolContext): McpTool[] {
           const message = await rest.createMessage(target, {
             content: piece,
             replyTo: index === 0 ? replyTarget : undefined,
-            files: last && files.length ? files : undefined
+            files: last && files.length ? files : undefined,
+            embeds: last && embeds.length ? embeds : undefined
           })
           ids.push(message.id)
+        }
+        const lastId = ids[ids.length - 1]
+        if (choices.length > 0 && lastId) {
+          for (const emoji of CHOICE_EMOJIS.slice(0, choices.length)) {
+            await rest.addReaction(target, lastId, emoji)
+          }
+          context.choicesPosted(target, lastId, choices)
         }
         if (context.isThread(target)) {
           context.followThread(target)
@@ -334,6 +448,41 @@ export function createTools(context: ToolContext): McpTool[] {
           context.posted(target, null, ids)
         }
         return json({ channel_id: target, message_ids: ids })
+      }
+    },
+    {
+      name: 'fluxer_download',
+      title: 'Download Fluxer attachments',
+      description:
+        'Saves the attachments of a Fluxer message to this computer (files under 25 MB) and returns their local paths. Only the message\'s own attachments can be fetched; filename picks one.',
+      inputSchema: {
+        type: 'object',
+        required: ['channel_id', 'message_id'],
+        properties: {
+          channel_id: SNOWFLAKE,
+          message_id: SNOWFLAKE,
+          filename: { type: 'string', description: 'Only the attachment with this name' }
+        }
+      },
+      annotations: { readOnlyHint: false, openWorldHint: true },
+      async call(args) {
+        const channelId = snowflake(args, 'channel_id', true)
+        const messageId = snowflake(args, 'message_id', true)
+        const only = str(args, 'filename')
+        const message = await context.rest().getMessage(channelId, messageId)
+        const wanted = (message.attachments ?? []).filter((file) => !only || file.filename === only)
+        if (wanted.length === 0) {
+          throw new Error(only ? `No attachment named ${only} on that message` : 'That message has no attachments')
+        }
+        const saved: { filename: string; path: string; size?: number }[] = []
+        for (const file of wanted) {
+          if (!file.url) {
+            throw new Error(`${file.filename} has no download URL`)
+          }
+          const path = await context.saveAttachment(messageId, safeFilename(file.filename), file.url)
+          saved.push({ filename: file.filename, path, size: file.size })
+        }
+        return json({ message_id: messageId, files: saved })
       }
     },
     {

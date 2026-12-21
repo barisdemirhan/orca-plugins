@@ -2,7 +2,7 @@
 // message in a thread the bot follows. Everything else is ignored.
 import { isDirectChannel, isThreadChannel, type MessageCreateEvent } from './fluxer/types'
 
-export type WakeKind = 'mention' | 'dm' | 'reply' | 'thread'
+export type WakeKind = 'mention' | 'dm' | 'reply' | 'thread' | 'choice'
 
 export type FilterConfig = {
   botUserId: string

@@ -239,4 +239,14 @@ describe('instance discovery', () => {
     await assert.rejects(discoverInstance('ftp://chat.example.test', none.fetch), /Not a server address/)
     assert.equal(none.sent.length, 0)
   })
+
+  test('embeds go in the JSON body and typing is a bodiless POST that is not retried as idempotent', async () => {
+    const { rest, sent } = client([() => json(200, message), () => new Response(null, { status: 204 })])
+    await rest.createMessage('200', { content: '', nonce: '7', embeds: [{ title: 'Durum', color: 255 }] })
+    assert.deepEqual((JSON.parse(String(sent[0]!.body)) as { embeds: unknown[] }).embeds, [{ title: 'Durum', color: 255 }])
+    await rest.typing('200')
+    assert.equal(sent[1]!.method, 'POST')
+    assert.equal(new URL(sent[1]!.url).pathname, '/api/v1/channels/200/typing')
+    assert.equal(sent[1]!.body, undefined)
+  })
 })
