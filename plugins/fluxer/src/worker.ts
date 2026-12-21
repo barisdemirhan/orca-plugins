@@ -5,6 +5,8 @@ import { chmod, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/p
 import { homedir } from 'node:os'
 import { join, sep } from 'node:path'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
+import { accessOf, dmRefusal, widenedSettings, type AccessSettings } from './access'
+import { AccessRequests } from './access-requests'
 import { classifyMessage, mayAsk, RecentIds, stripMention, type FilterConfig, type Wake } from './filter'
 import { FluxerGateway, realTimers, type GatewayState, type SocketFactory, type SocketLike, type Timers } from './fluxer/gateway'
 import {
@@ -26,8 +28,10 @@ import {
   type ReactionEvent
 } from './fluxer/types'
 import { emptyOAuthState, OAuthServer, safeEqual, type HttpAnswer, type OAuthState } from './mcp/oauth'
-import { McpHttpServer } from './mcp/server'
+import { McpHttpServer, type McpTool } from './mcp/server'
 import { createAdminTools } from './mcp/admin'
+import { guardTools } from './mcp/guards'
+import { createLookupTool } from './mcp/lookup'
 import { CHOICE_EMOJIS, createTools, isAllowedUploadPath, MAX_FILE_BYTES } from './mcp/tools'
 import { BOT_PERMISSIONS, inviteUrl } from './permissions'
 import type {
@@ -56,7 +60,7 @@ import {
 
 /** The manifest's `contributes.mcpServers` URL names this port; change both together. */
 export const MCP_PORT = 39271
-const VERSION = '0.4.0'
+const VERSION = '0.5.0'
 const OFFICIAL_ENDPOINTS: InstanceEndpoints = {
   api: 'https://fluxer.com/api',
   gateway: 'wss://gateway.fluxer.com'
@@ -367,6 +371,7 @@ class FluxerPlugin {
   private identityRetries = 0
   private stopped = false
   private readonly tools
+  private readonly access: AccessRequests
 
   constructor(private readonly orca: OrcaWorkerApi) {
     const rest = (): FluxerRest => {
@@ -375,12 +380,36 @@ class FluxerPlugin {
       }
       return this.rest
     }
+    this.access = new AccessRequests({
+      config: () => this.config,
+      validate: (patch) => void this.validateConfig({ ...this.config, ...patch }),
+      save: (patch) => this.saveConfig(patch),
+      rest,
+      botUserId: () => this.botUser?.id ?? null,
+      now: () => runtime.clock.now(),
+      log: (message) => this.orca.log(message)
+    })
     const adminTools = createAdminTools({
+      changeAccess: (ownerId, change) => this.access.change(ownerId, change),
       rest,
       checkGrant: (grant, eventMessageId, session) => this.checkGrant(grant, eventMessageId, session),
       inviteBase: () => this.endpoints?.invite ?? `${this.endpoints?.webapp ?? this.config.serverUrl}/invite`
     })
-    this.tools = [...createTools({
+    const accessGet: McpTool = {
+      name: 'fluxer_access_get',
+      title: 'Who can wake the Fluxer bot',
+      description:
+        'The access settings: who (allowedUsers) and which roles (allowedRoles) may wake the bot in channels, in which channels (allowedChannels), only in threads or not, blocked users, whether DMs wake it (respondToDMs) and the DM list (dmAllowedUsers). An empty allowed list means everyone, or every channel; an empty DM list means only owners. Change them with fluxer_access_set.',
+      inputSchema: { type: 'object', properties: {} },
+      annotations: { readOnlyHint: true },
+      call: async () => ({ text: JSON.stringify({ ...accessOf(this.config), ownerUsers: this.config.ownerUsers }, null, 2) })
+    }
+    const lookup = createLookupTool({
+      rest,
+      botUserId: () => this.botUser?.id ?? null,
+      canDm: (userId) => dmRefusal(this.config, userId) === null
+    })
+    this.tools = guardTools([...createTools({
       rest,
       botUserId: () => this.botUser?.id ?? null,
       inbox: () => this.inbox,
@@ -394,7 +423,50 @@ class FluxerPlugin {
       saveAttachment: (messageId, attachmentId, filename, url, size) =>
         this.saveAttachment(messageId, attachmentId, filename, url, size),
       isDownload: (path) => isInside(path, runtime.downloadDir)
-    }), ...adminTools]
+    }), lookup, accessGet, ...adminTools], {
+      postTarget: (to) => this.postTarget(rest(), to),
+      isProtected: (messageId) => this.access.isNotice(messageId)
+    })
+  }
+
+  /** Where fluxer_post may post: a DM only with people the bot may DM, every one of them. */
+  private async postTarget(
+    rest: FluxerRest,
+    to: { userId: string } | { channelId: string }
+  ): Promise<{ channelId: string; warning?: string }> {
+    let channelId: string
+    let recipients: string[]
+    if ('userId' in to) {
+      const refusal = dmRefusal(this.config, to.userId)
+      if (refusal) throw new Error(refusal)
+      channelId = (await rest.openDm(to.userId)).id
+      recipients = [to.userId]
+    } else {
+      channelId = to.channelId
+      const known = this.channelTypes.get(channelId)
+      if (known !== undefined && !isDirectChannel(known)) return { channelId }
+      let channel: FluxerChannel
+      try {
+        channel = await rest.getChannel(channelId)
+      } catch (error) {
+        // No such channel: the post itself fails.
+        if (error instanceof FluxerHttpError && error.status === 404) return { channelId }
+        throw error
+      }
+      this.rememberChannels([channel])
+      if (!isDirectChannel(channel.type)) return { channelId }
+      recipients = (channel.recipients ?? []).map((user) => user.id).filter((id) => id !== this.botUser?.id)
+      if (recipients.length === 0) {
+        throw new Error('Fluxer did not say who is in this DM, so the bot does not post there. Use user_id.')
+      }
+      for (const id of recipients) {
+        const refusal = dmRefusal(this.config, id)
+        if (refusal) throw new Error(refusal)
+      }
+    }
+    return this.config.respondToDMs
+      ? { channelId }
+      : { channelId, warning: 'DMs do not wake the agent here (respondToDMs is off): an answer to this message will not wake you.' }
   }
 
   async start(): Promise<void> {
@@ -691,6 +763,7 @@ class FluxerPlugin {
       if (typeof id !== 'string') continue
       this.deleted.add(id)
       this.choices.delete(id)
+      this.access.deleted(id)
       const pending = this.pending.get(id)
       if (pending) {
         this.pending.delete(id)
@@ -722,6 +795,10 @@ class FluxerPlugin {
   private async onReaction(reaction: ReactionEvent): Promise<void> {
     const bot = this.botUser
     if (!bot || !reaction?.message_id || reaction.user_id === bot.id) {
+      return
+    }
+    // An owner answering an access confirmation: handled by the plugin, no agent wakes.
+    if (await this.access.onReaction(reaction)) {
       return
     }
     if (this.config.ignoreBots && reaction.member?.user?.bot) {
@@ -981,7 +1058,7 @@ class FluxerPlugin {
     return { ...event, admin_grant: grant }
   }
 
-  private checkGrant(grant: string, eventMessageId: string, session: string): void {
+  private checkGrant(grant: string, eventMessageId: string, session: string): string {
     if (this.config.ownerUsers.length === 0) {
       throw new Error('Admin tools are off: this Fluxer bot has no owner yet. Pair one with fluxer-setup.')
     }
@@ -1005,6 +1082,7 @@ class FluxerPlugin {
     }
     // The first use ties the grant to this session, so a later wake cannot reuse it.
     entry.session = session
+    return entry.authorId
   }
 
   private async launchAgent(
@@ -1464,6 +1542,7 @@ class FluxerPlugin {
     this.ownerClaim = null
     this.ownerClaimEnded = null
     this.grants.clear()
+    this.access.clear()
     this.ownerNames = {}
     removed.push('settings (server, webhook URL, Orca bot, DM and channel lists)')
     this.config = DEFAULT_CONFIG
@@ -1552,34 +1631,23 @@ class FluxerPlugin {
 
   /**
    * /setup may narrow who can wake the bot but not widen it, for the same reason it cannot touch
-   * owners: loosening happens in the Fluxer panel. Narrowing: turn on onlyInThreads, add blocked
-   * users, or set the allow-lists while both are empty. The two lists add up (a listed user OR a
-   * listed role), so once either is set nobody can be added to either, and a set one cannot be emptied.
+   * owners: loosening happens in the Fluxer panel, or through the access tool with an owner's ✅.
+   * What counts as widening is `widenedSettings`; /setup enforces it for these four settings only
+   * (on a server without a panel it may still open allowedChannels).
    */
   private assertTightens(input: Partial<FluxerConfig>): void {
-    const has = (key: keyof FluxerConfig): boolean => Boolean(input) && typeof input === 'object' && Object.hasOwn(input, key)
-    const refuse = (key: string): never => {
-      throw hostCode('invalid_params', `/setup can only narrow ${key}; widen it in the Fluxer panel in Orca.`)
+    const changes = (typeof input === 'object' && input !== null ? input : {}) as Partial<FluxerConfig>
+    const current = accessOf(this.config)
+    const next: AccessSettings = { ...current }
+    for (const key of ['allowedUsers', 'allowedRoles', 'blockedUsers'] as const) {
+      if (Object.hasOwn(changes, key)) next[key] = idList(changes[key])
     }
-    if (has('onlyInThreads') && input.onlyInThreads === false && this.config.onlyInThreads) {
-      refuse('onlyInThreads')
-    }
-    if (has('blockedUsers')) {
-      const next = new Set(idList(input.blockedUsers))
-      if (this.config.blockedUsers.some((id) => !next.has(id))) {
-        refuse('blockedUsers')
-      }
-    }
-    const restricted = this.config.allowedUsers.length > 0 || this.config.allowedRoles.length > 0
-    for (const key of ['allowedUsers', 'allowedRoles'] as const) {
-      if (!has(key)) {
-        continue
-      }
-      const previous = this.config[key]
-      const next = idList(input[key])
-      if ((previous.length > 0 && next.length === 0) || (restricted && next.some((id) => !previous.includes(id)))) {
-        refuse(key)
-      }
+    if (Object.hasOwn(changes, 'onlyInThreads') && changes.onlyInThreads === false) next.onlyInThreads = false
+    const widened = widenedSettings(current, next).find((key) =>
+      ['onlyInThreads', 'blockedUsers', 'allowedUsers', 'allowedRoles'].includes(key)
+    )
+    if (widened) {
+      throw hostCode('invalid_params', `/setup can only narrow ${widened}; widen it in the Fluxer panel in Orca.`)
     }
   }
 
@@ -1587,6 +1655,7 @@ class FluxerPlugin {
     const previous = this.config
     const next = this.validateConfig({ ...previous, ...input })
     this.config = next
+    if (next.serverUrl !== previous.serverUrl) this.access.clear()
     await this.orca.storage.set(KEY.config, next)
     if (next.serverUrl !== previous.serverUrl && this.token) {
       void this.connect()
@@ -1610,6 +1679,7 @@ class FluxerPlugin {
       )
     }
     await this.orca.secrets.set(KEY.token, token)
+    this.access.clear()
     this.token = token
     void this.connect()
     return this.snapshot()
@@ -1618,6 +1688,7 @@ class FluxerPlugin {
   private async clearToken(): Promise<FluxerState> {
     await this.orca.secrets.delete(KEY.token)
     this.token = null
+    this.access.clear()
     this.disconnect()
     this.setConnection('no-token', null)
     return this.snapshot()

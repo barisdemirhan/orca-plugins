@@ -9,9 +9,12 @@ export type AdminContext = {
   rest(): FluxerRest
   /**
    * Throws a readable error unless `grant` was issued for `eventMessageId`, is still valid, and is
-   * unused or was first used by the same MCP session (`session`).
+   * unused or was first used by the same MCP session (`session`). Returns the owner it was
+   * issued for.
    */
-  checkGrant(grant: string, eventMessageId: string, session: string): void
+  checkGrant(grant: string, eventMessageId: string, session: string): string
+  /** Narrows at once; widening waits for `ownerId`'s ✅ in a DM. */
+  changeAccess(ownerId: string, change: Record<string, unknown>): Promise<unknown>
   /** Where invite codes open, such as `https://fluxer.example/invite` (discovery's `invite`). */
   inviteBase(): string
 }
@@ -73,7 +76,7 @@ async function needs<T>(permission: PermissionName | null, run: () => Promise<T>
 type AdminTool = Omit<McpTool, 'call' | 'inputSchema'> & {
   properties: Record<string, unknown>
   required: string[]
-  run(args: Record<string, unknown>): Promise<ToolResult>
+  run(args: Record<string, unknown>, ownerId: string): Promise<ToolResult>
 }
 
 function guarded(context: AdminContext, tool: AdminTool): McpTool {
@@ -90,8 +93,8 @@ function guarded(context: AdminContext, tool: AdminTool): McpTool {
     async call(args, _signal, caller) {
       const grant = typeof args.grant === 'string' ? args.grant : ''
       const eventMessageId = typeof args.event_message_id === 'string' ? args.event_message_id : ''
-      context.checkGrant(grant, eventMessageId, caller.session)
-      return tool.run(args)
+      const ownerId = context.checkGrant(grant, eventMessageId, caller.session)
+      return tool.run(args, ownerId)
     }
   }
 }
@@ -103,7 +106,8 @@ export const ADMIN_TOOL_NAMES = [
   'fluxer_role_set',
   'fluxer_pin',
   'fluxer_message_remove',
-  'fluxer_invite_create'
+  'fluxer_invite_create',
+  'fluxer_access_set'
 ] as const
 
 export function createAdminTools(context: AdminContext): McpTool[] {
@@ -274,6 +278,26 @@ export function createAdminTools(context: AdminContext): McpTool[] {
         )
         const code = typeof invite?.code === 'string' ? invite.code : null
         return json({ code, url: code ? `${context.inviteBase().replace(/\/+$/, '')}/${code}` : null })
+      }
+    },
+    {
+      name: 'fluxer_access_set',
+      title: 'Change who can wake the Fluxer bot',
+      description:
+        'Changes the access settings (read them with fluxer_access_get). add / remove are id lists per setting: allowedUsers, allowedRoles, allowedChannels, blockedUsers, dmAllowedUsers. Narrowing applies at once. Anything that lets more people in (removing the last id of allowedUsers, allowedRoles or allowedChannels included) is only applied after the owner reacts ✅ to a DM the bot sends them. Owners cannot be changed.',
+      properties: {
+        add: { type: 'object', description: 'Ids to add, per list' },
+        remove: { type: 'object', description: 'Ids to remove, per list' },
+        onlyInThreads: { type: 'boolean' },
+        respondToDMs: { type: 'boolean' }
+      },
+      required: [],
+      annotations: { idempotentHint: true, openWorldHint: true },
+      async run(args, ownerId) {
+        const { grant: _grant, event_message_id: _event, ...change } = args
+        const unknown = Object.keys(change).filter((key) => !['add', 'remove', 'onlyInThreads', 'respondToDMs'].includes(key))
+        if (unknown.length > 0) throw new Error(`Cannot change ${unknown.join(', ')} with this tool`)
+        return json(await context.changeAccess(ownerId, change))
       }
     }
   ]

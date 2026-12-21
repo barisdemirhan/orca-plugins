@@ -62,6 +62,8 @@ export type FluxerChannel = {
   name?: string | null
   guild_id?: string | null
   parent_id?: string | null
+  /** DM channels: the people in it, the bot itself left out. */
+  recipients?: FluxerUser[]
 }
 
 export const ChannelType = {

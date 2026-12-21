@@ -1958,3 +1958,257 @@ describe('typing, choices and downloads', () => {
     assert.equal(prompts(w).length, 0)
   })
 })
+
+/** A fake Fluxer for access management, DMs and lookup: it records what the bot sends. */
+function accessFluxer() {
+  const sent: { id: string; channel: string; content: string }[] = []
+  const opened: string[] = []
+  const reacted: string[] = []
+  const users: Record<string, { username: string; global_name: string | null; bot?: boolean }> = {
+    '7': { username: 'sahip', global_name: null },
+    '41': { username: 'isik.s', global_name: 'IŞIK Şahin' },
+    '42': { username: 'ilker', global_name: 'İlker' }
+  }
+  const user = (id: string) => ({ id, ...users[id] })
+  routes = (url, method, body) => {
+    const path = url.pathname.replace('/api/v1', '')
+    if (method === 'POST' && path === '/users/@me/channels') {
+      const { recipient_id } = JSON.parse(body!) as { recipient_id: string }
+      opened.push(recipient_id)
+      return Response.json({ id: recipient_id === '7' ? '700' : `70${recipient_id}`, type: 1 })
+    }
+    const posted = /^\/channels\/(\d+)\/messages$/.exec(path)
+    if (method === 'POST' && posted) {
+      const message = { id: String(5000 + sent.length), channel: posted[1]!, content: (JSON.parse(body!) as { content: string }).content }
+      sent.push(message)
+      return Response.json({ id: message.id, channel_id: message.channel, content: message.content, author: { id: '100' } })
+    }
+    if (method === 'PUT' && path.includes('/reactions/')) {
+      reacted.push(decodeURIComponent(path))
+      return new Response(null, { status: 204 })
+    }
+    if (method !== 'GET') return null
+    const single = /^\/users\/(\d+)$/.exec(path)
+    if (single && users[single[1]!]) return Response.json(user(single[1]!))
+    if (path === '/users/@me/guilds') return Response.json([{ id: '900', name: 'Ekip' }])
+    // Like Fluxer, only the channels the bot can see; 299 is hidden from it.
+    if (path === '/guilds/900/channels') {
+      return Response.json([
+        { id: '250', type: 4, name: 'İŞLER' },
+        { id: '200', type: 0, name: 'ışık-odası', parent_id: '250' }
+      ])
+    }
+    if (path === '/guilds/900/members') {
+      return Response.json(['41', '42'].map((id) => ({ user: user(id), nick: null, roles: [] })))
+    }
+    if (path === '/channels/7099') {
+      return Response.json({ id: '7099', type: 3, recipients: [user('41'), user('42')] })
+    }
+    if (path === '/channels/200') return Response.json({ id: '200', type: 0, name: 'ışık-odası' })
+    return null
+  }
+  return { sent, opened, reacted }
+}
+
+async function withAccess(config: Record<string, unknown> = {}) {
+  const fluxer = accessFluxer()
+  const started = await start({
+    token: FAKE_TOKEN,
+    config: {
+      trigger: 'agent',
+      workspaceId: 'ws-1',
+      agent: 'claude',
+      reactions: false,
+      ownerUsers: ['7'],
+      dmAllowedUsers: ['41'],
+      respondToDMs: true,
+      ...config
+    }
+  })
+  await until(() => started.sockets.length === 1, 'the gateway socket')
+  handshake(started.sockets[0]!)
+  const w = started.worker
+  const bearer = await mcpBearer(w)
+  const wake = config.respondToDMs === false ? { ...mention, id: '901', author: { id: '7', username: 'sahip' } } : dm('901', '7', 'change access')
+  started.sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: wake })
+  await until(() => prompts(w).length === 1, 'the owner wake')
+  const grant = /"admin_grant": "([^"]+)"/.exec(prompts(w)[0]!)![1]!
+  const call = (name: string, args: Record<string, unknown>) => callTool(w, bearer, name, args)
+  const set = (change: Record<string, unknown>) => call('fluxer_access_set', { grant, event_message_id: '901', ...change })
+  const access = async () => JSON.parse((await call('fluxer_access_get', {})).text) as Record<string, unknown>
+  let seq = 10
+  const react = (messageId: string, userId: string, emoji = '✅', channel = '700') => {
+    seq += 1
+    started.sockets[0]!.server({
+      op: 0,
+      t: 'MESSAGE_REACTION_ADD',
+      s: seq,
+      d: { message_id: messageId, channel_id: channel, user_id: userId, emoji: { id: null, name: emoji } }
+    })
+  }
+  return { ...started, ...fluxer, call, set, access, react, grant }
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 30))
+
+describe('access settings from Fluxer', () => {
+  test('reading needs no grant; changing without an owner grant does nothing', async () => {
+    const t = await withAccess()
+    assert.deepEqual((await t.access()).dmAllowedUsers, ['41'])
+    for (const grant of ['', 'made-up']) {
+      const result = await t.call('fluxer_access_set', { grant, event_message_id: '901', add: { dmAllowedUsers: ['42'] } })
+      assert.equal(result.isError, true)
+    }
+    assert.deepEqual((await t.access()).dmAllowedUsers, ['41'])
+    assert.equal(t.sent.length, 0)
+  })
+
+  test('narrowing applies at once, emptying the DM list included', async () => {
+    const t = await withAccess()
+    const result = await t.set({ add: { blockedUsers: ['42'] }, remove: { dmAllowedUsers: ['41'] }, onlyInThreads: true })
+    assert.equal(result.isError, false, result.text)
+    const now = await t.access()
+    assert.deepEqual([now.blockedUsers, now.dmAllowedUsers, now.onlyInThreads], [['42'], [], true])
+    assert.equal(t.sent.length, 0)
+  })
+
+  test("widening waits for the owner's own reaction, once, and wakes no agent", async () => {
+    const t = await withAccess()
+    const result = await t.set({ add: { dmAllowedUsers: ['42'] } })
+    assert.equal(result.isError, false, result.text)
+    assert.match(result.text, /waiting_for_owner/)
+    const notice = t.sent[0]!
+    assert.equal(notice.channel, '700')
+    assert.match(notice.content, /dmAllowedUsers: add `İlker` \(username `ilker`, id 42\)/)
+    assert.deepEqual(t.reacted.map((path) => path.split('/reactions/')[1]!.split('/')[0]), ['✅', '❌'])
+
+    t.react(notice.id, '1')
+    t.react(notice.id, '100')
+    t.react(notice.id, '7', '👍')
+    await settle()
+    assert.deepEqual((await t.access()).dmAllowedUsers, ['41'])
+    assert.equal(t.sent.length, 1)
+
+    t.react(notice.id, '7')
+    await until(() => t.sent.length === 2, 'the outcome')
+    assert.match(t.sent[1]!.content, /Applied: dmAllowedUsers/)
+    assert.deepEqual((await t.access()).dmAllowedUsers, ['41', '42'])
+
+    // Single use: the same message cannot put the id back after it was removed.
+    await t.set({ remove: { dmAllowedUsers: ['42'] } })
+    t.react(notice.id, '7')
+    await settle()
+    assert.deepEqual((await t.access()).dmAllowedUsers, ['41'])
+    assert.equal(t.sent.length, 2)
+    assert.equal(prompts(t.worker).length, 1)
+  })
+
+  test('an expired or rejected request changes nothing', async () => {
+    const t = await withAccess()
+    await t.set({ add: { dmAllowedUsers: ['42'] } })
+    skew = 11 * 60 * 1000
+    t.react(t.sent[0]!.id, '7')
+    await until(() => t.sent.length === 2, 'the expiry notice')
+    assert.match(t.sent[1]!.content, /expired/)
+    assert.deepEqual((await t.access()).dmAllowedUsers, ['41'])
+
+    skew = 0
+    await t.set({ add: { dmAllowedUsers: ['42'] } })
+    const second = t.sent[2]!.id
+    t.react(second, '7', '❌')
+    await until(() => t.sent.length === 4, 'the cancel notice')
+    assert.match(t.sent[3]!.content, /Cancelled/)
+    t.react(second, '7')
+    await settle()
+    assert.deepEqual((await t.access()).dmAllowedUsers, ['41'])
+  })
+
+  test('removing the last id of an allowed list, or unblocking, needs approval', async () => {
+    const t = await withAccess({ allowedUsers: ['41'], allowedChannels: ['200'], blockedUsers: ['42'] })
+    for (const remove of [{ allowedUsers: ['41'] }, { allowedChannels: ['200'] }, { blockedUsers: ['42'] }]) {
+      const result = await t.set({ remove })
+      assert.match(result.text, /waiting_for_owner/, JSON.stringify(remove))
+    }
+    const now = await t.access()
+    assert.deepEqual([now.allowedUsers, now.allowedChannels, now.blockedUsers], [['41'], ['200'], ['42']])
+    assert.match(t.sent[0]!.content, /EVERYONE/)
+    assert.match(t.sent[1]!.content, /EVERY channel/)
+    // Only the newest request can still be approved.
+    t.react(t.sent[0]!.id, '7')
+    await settle()
+    assert.deepEqual((await t.access()).allowedUsers, ['41'])
+  })
+
+  test('agent tools cannot touch a confirmation message', async () => {
+    const t = await withAccess()
+    await t.set({ add: { dmAllowedUsers: ['42'] } })
+    const target = { channel_id: '700', message_id: t.sent[0]!.id }
+    const attempts = [
+      t.call('fluxer_edit', { ...target, content: 'harmless' }),
+      t.call('fluxer_delete', target),
+      t.call('fluxer_react', { ...target, emoji: '✅' }),
+      t.call('fluxer_message_remove', { ...target, grant: t.grant, event_message_id: '901' })
+    ]
+    for (const result of await Promise.all(attempts)) {
+      assert.equal(result.isError, true)
+      assert.match(result.text, /access confirmation/)
+    }
+  })
+
+  test('owners cannot be changed this way', async () => {
+    const t = await withAccess()
+    for (const change of [{ ownerUsers: ['1'] }, { add: { ownerUsers: ['1'] } }, { add: { blockedUsers: ['7'] } }]) {
+      assert.equal((await t.set(change)).isError, true, JSON.stringify(change))
+    }
+    assert.deepEqual((await t.access()).ownerUsers, ['7'])
+    assert.equal(t.sent.length, 0)
+  })
+})
+
+describe('starting a DM', () => {
+  test('fluxer_post opens a DM with a listed person or an owner, without a grant', async () => {
+    const t = await withAccess()
+    for (const userId of ['41', '7']) {
+      const result = await t.call('fluxer_post', { user_id: userId, content: 'hello' })
+      assert.equal(result.isError, false, result.text)
+    }
+    assert.deepEqual(t.sent.map((message) => message.channel), ['7041', '700'])
+    assert.equal((await t.call('fluxer_post', { content: 'x' })).isError, true)
+    assert.equal((await t.call('fluxer_post', { user_id: '41', channel_id: '200', content: 'x' })).isError, true)
+  })
+
+  test('someone unlisted or blocked is refused, by user_id and by a DM channel_id', async () => {
+    const t = await withAccess({ dmAllowedUsers: ['41', '43'], blockedUsers: ['43'] })
+    const unlisted = await t.call('fluxer_post', { user_id: '42', content: 'hi' })
+    assert.match(unlisted.text, /fluxer_access_set|Fluxer panel/)
+    assert.equal(unlisted.isError, true)
+    const blocked = await t.call('fluxer_post', { user_id: '43', content: 'hi' })
+    assert.equal(blocked.isError, true)
+    assert.match(blocked.text, /blocked/)
+    // A group DM where one person is not on the list.
+    const group = await t.call('fluxer_post', { channel_id: '7099', content: 'hi' })
+    assert.equal(group.isError, true)
+    assert.deepEqual(t.opened.filter((id) => id !== '7'), [])
+    assert.equal(t.sent.length, 0)
+  })
+
+  test('with DMs off it still sends and says the answer will not wake the agent', async () => {
+    const t = await withAccess({ respondToDMs: false })
+    const result = await t.call('fluxer_post', { user_id: '41', content: 'hello' })
+    assert.equal(result.isError, false, result.text)
+    assert.match(result.text, /will not wake you/)
+  })
+})
+
+describe('fluxer_lookup', () => {
+  test('finds by name ignoring Turkish case and accents, only channels the bot can see', async () => {
+    const t = await withAccess()
+    const channels = JSON.parse((await t.call('fluxer_lookup', { query: 'ISIK', kind: 'channel' })).text)
+    assert.deepEqual(channels.channels, [{ id: '200', name: 'ışık-odası', type: 'text', category: 'İŞLER', server: 'Ekip' }])
+    const people = JSON.parse((await t.call('fluxer_lookup', { query: 'ilk', kind: 'user' })).text)
+    assert.deepEqual(people.users, [{ id: '42', username: 'ilker', display_name: 'İlker', bot: false, can_dm: false }])
+    const listed = JSON.parse((await t.call('fluxer_lookup', { query: 'sahin', kind: 'user' })).text)
+    assert.equal(listed.users[0].can_dm, true)
+    assert.equal((await t.call('fluxer_lookup', { query: 'i' })).isError, true)
+  })
+})
