@@ -53,6 +53,7 @@ Son olarak komut, botun genel profili için elle yapılacak tek adımı yazar ve
 | --- | --- |
 | `fluxer-setup status --bot Hoshi` | Neyin kurulu, neyin eksik olduğunu gösterir. |
 | `fluxer-setup owner --bot Hoshi` | İlk sahip için eşleştirme kodu üretir; sahip varsa panel yolunu söyler. `owner status` sahipleri listeler. |
+| `fluxer-setup access --bot Hoshi` | Kanalda kimin botu uyandırabileceğini gösterir; `--in-threads on`, `--users <id,…>`, `--roles <id,…>`, `--block <id,…>` (`none` listeyi boşaltır) ile daraltır. Genişletme yalnız panelden (aşağıda). |
 | `fluxer-setup identity --bot Hoshi` | Orca botunun adını ve avatarını yeniden uygular. |
 | `fluxer-setup reset --bot Hoshi` | Kurulumun eklediği her şeyi kaldırır (aşağıda). |
 
@@ -121,6 +122,12 @@ Bot, `--bot` ile seçilen Orca botunun adını (`bot.json` içindeki `name`) ve 
 Bot şu durumlarda Orca botunu uyandırır: bottan bahsedildiğinde, botun mesajına yanıt verildiğinde, botun takip ettiği bir konuya yazıldığında ve DM geldiğinde. Dakikada en çok 30 uyandırma yapılır; aynı mesaj iki kez işlenmez.
 
 - **DM'ler:** Yalnız `dmAllowedUsers` listesindeki kullanıcıların ve sahiplerin DM'leri botu uyandırır. Liste boşsa yalnız sahipler yazabilir; sahip de yoksa hiçbir DM ajanı uyandırmaz ve DM'ler yalnız eşleştirme kodu için kullanılır. Sahip eşleşince listeye eklenir. Liste panelden düzenlenir.
+- **Kim sorabilir, yalnız konular, engelleme (Discord otomasyonunun `inThread` / `from` / `exceptFrom` karşılığı):** Üç ayar da varsayılan olarak kapalı/boştur; eski ayar dosyalarında bu alanlar yoksa davranış değişmez. Paneldeki "Wake an agent" kartından (ya da `fluxer-setup access` ile) ayarlanır:
+  - `onlyInThreads`: kanallarda bot yalnız konu içinde uyanır (DM'ler etkilenmez).
+  - `allowedUsers` / `allowedRoles`: biri doluysa kanalda yalnız listedeki kullanıcılar, sahipler ve listedeki bir role sahip üyeler botu uyandırır. Rol, Fluxer'ın `MESSAGE_CREATE` olayındaki `member.roles` alanından okunur; rol bilgisi gelmeyen olay (ör. bazı tepki olayları) rol listesi doluyken geçmez. DM izin listesi (`dmAllowedUsers`) ve sahip kodu eskisi gibi çalışır.
+  - `blockedUsers`: bu kullanıcılar kanalda da DM'de de botu uyandıramaz; her izin listesinden önce gelir.
+  - `fluxer-setup access` yalnız daraltabilir (sahip listesi gibi, gevşetme paneldendir): `onlyInThreads` kapatılamaz, engel listesinden ve izin listelerinden kişi çıkarılamaz, dolu bir izin listesi boşaltılamaz.
+  Örnek: `fluxer-setup access --bot Hoshi --in-threads on --roles 323456789012345678 --block 999888777666555444`.
 - **0.2.x'ten yükseltirken:** 0.2.x'te boş `dmAllowedUsers` "herkes" demekti; 0.3.0'da "yalnız sahipler" demek. Herkesten DM almak isteyen kurulumlar kişileri panelden listeye eklemeli.
 - **`webhook.call` ve Orca Cloud:** Uyandırma Orca Cloud üzerinden gider. Her isteğin gövdesi (Fluxer mesajı ve yazarı) bulutta 7 gün tutulur. Bunu istemiyorsanız panelden `agent.launch` yolunu seçin; o yol bu bilgisayarda sade bir ajan başlatır, bir Orca botu değil.
 - Ajana yanıtını `fluxer_post` ile `reply_to` vererek aynı konuya yazması söylenir. 👀 iletildiğini, ✅ yanıtlandığını gösterir.
@@ -144,14 +151,15 @@ Ajan araçları: `fluxer_find`, `fluxer_read`, `fluxer_post` (konu açma, 4000 k
 | Mesaj düzenleme | Yok sayılır (Orca'nın yerel bağlayıcıları da düzenleme olayını işlemez) |
 | Mesaj silme | Bekleyen yanıt, yazıyor göstergesi, sunulan seçenekler ve gelen kutusu kaydı silinir |
 | Tam HTML sayfa | `fluxer_post`, `html` çitindeki tam belgeyi `.html` ek olarak yollar; parçacıklar satır içinde kalır |
+| "Who can ask", `inThread` / `from` / `exceptFrom` | `allowedUsers`, `allowedRoles`, `onlyInThreads`, `blockedUsers` (panel ve `fluxer-setup access`) |
 | Ajan hata verirse | ⚠️ tepkisi ve mesaja kısa bir yanıt bildirimi |
 
 ### Resmî Orca'da eklentinin sınırı
 
 Eklenti stok Orca'da çalışır; aşağıdakiler eklenti API'sinin dışındadır:
 
-- `orca bot reply` ve konuşmaya bağlı yanıt, bot sohbeti rozeti/kaynağı, bot bağlantıları ekranı, "Who can ask" arayüzü: Fluxer konuşması Orca'nın bot sohbetine bağlanamaz. Ajan `fluxer_post` ile yanıtlar; izinler eklentinin kendi listeleridir.
-- Otomasyon tetikleyicisi `on: fluxer …` ve `inThread` / `from` / `exceptFrom` süzgeçleri: eklenti otomasyon kaynağı kaydedemez.
+- `orca bot reply` ve konuşmaya bağlı yanıt, bot sohbeti rozeti/kaynağı, bot bağlantıları ekranı, Orca'nın "Who can ask" arayüzü (eklentinin kendi kim-sorabilir listeleri vardır): Fluxer konuşması Orca'nın bot sohbetine bağlanamaz. Ajan `fluxer_post` ile yanıtlar; izinler eklentinin kendi listeleridir.
+- Otomasyon tetikleyicisi `on: fluxer …`: eklenti otomasyon kaynağı kaydedemez. `inThread` / `from` / `exceptFrom` karşılıkları eklentinin kendi ayarlarıdır (yukarıda).
 - Ajanın son mesajını Fluxer'a göndermek: Orca eklentiye yalnız durum olayı verir, içerik vermez; ajan kendi yanıtını `fluxer_post` ile yazmalıdır.
 
 ## Güvenlik

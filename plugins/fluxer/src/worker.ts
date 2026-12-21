@@ -5,7 +5,7 @@ import { chmod, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/p
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
-import { classifyMessage, RecentIds, stripMention, type FilterConfig, type Wake } from './filter'
+import { classifyMessage, mayAsk, RecentIds, stripMention, type FilterConfig, type Wake } from './filter'
 import { FluxerGateway, realTimers, type GatewayState, type SocketFactory, type SocketLike, type Timers } from './fluxer/gateway'
 import {
   DEFAULT_SERVER_URL,
@@ -115,6 +115,10 @@ export const DEFAULT_CONFIG: FluxerConfig = {
   ignoreBots: true,
   allowedChannels: [],
   dmAllowedUsers: [],
+  onlyInThreads: false,
+  allowedUsers: [],
+  allowedRoles: [],
+  blockedUsers: [],
   ownerUsers: [],
   applicationId: '',
   reactions: true,
@@ -211,6 +215,10 @@ export function sanitizeConfig(raw: unknown): FluxerConfig {
     ignoreBots: flag('ignoreBots'),
     allowedChannels: idList(input.allowedChannels),
     dmAllowedUsers: idList(input.dmAllowedUsers),
+    onlyInThreads: flag('onlyInThreads'),
+    allowedUsers: idList(input.allowedUsers),
+    allowedRoles: idList(input.allowedRoles),
+    blockedUsers: idList(input.blockedUsers),
     ownerUsers: idList(input.ownerUsers),
     applicationId: typeof input.applicationId === 'string' && ID_PATTERN.test(input.applicationId) ? input.applicationId : '',
     reactions: flag('reactions'),
@@ -694,7 +702,13 @@ class FluxerPlugin {
     const config = this.filterConfig(bot)
     const isDm = !reaction.guild_id && (type === undefined || isDirectChannel(type))
     // Same rules as a message: who may wake the bot in a DM, and which channels it listens in.
+    if (config.blockedUsers?.has(reaction.user_id)) {
+      return
+    }
     if (isDm ? !config.respondToDMs || !config.dmAllowedUsers.has(reaction.user_id) : config.allowedChannels.size > 0 && !config.allowedChannels.has(reaction.channel_id)) {
+      return
+    }
+    if (!isDm && ((config.onlyInThreads && !isThreadChannel(type)) || !mayAsk(config, reaction.user_id, reaction.member?.roles))) {
       return
     }
     if (!this.recent.add(`choice:${reaction.message_id}`)) {
@@ -733,7 +747,15 @@ class FluxerPlugin {
       followedThreads: this.followed,
       allowedChannels: new Set(this.config.allowedChannels),
       // DMs only from listed people and owners; with neither, no DM wakes the agent.
-      dmAllowedUsers: new Set([...this.config.dmAllowedUsers, ...this.config.ownerUsers])
+      dmAllowedUsers: new Set([...this.config.dmAllowedUsers, ...this.config.ownerUsers]),
+      onlyInThreads: this.config.onlyInThreads,
+      // Owners may always ask in channels once a "who can ask" list is set.
+      allowedUsers:
+        this.config.allowedUsers.length > 0 || this.config.allowedRoles.length > 0
+          ? new Set([...this.config.allowedUsers, ...this.config.ownerUsers])
+          : new Set<string>(),
+      allowedRoles: new Set(this.config.allowedRoles),
+      blockedUsers: new Set(this.config.blockedUsers)
     }
   }
 
@@ -1441,7 +1463,39 @@ class FluxerPlugin {
         )
       }
     }
+    this.assertTightens(input)
     return this.saveConfig(input)
+  }
+
+  /**
+   * /setup may narrow who can wake the bot but not widen it, for the same reason it cannot touch
+   * owners: loosening happens in the Fluxer panel. Narrowing: turn on onlyInThreads, add blocked
+   * users, or set the allow-lists (a list may only shrink once it is set).
+   */
+  private assertTightens(input: Partial<FluxerConfig>): void {
+    const has = (key: keyof FluxerConfig): boolean => Boolean(input) && typeof input === 'object' && Object.hasOwn(input, key)
+    const refuse = (key: string): never => {
+      throw hostCode('invalid_params', `/setup can only narrow ${key}; widen it in the Fluxer panel in Orca.`)
+    }
+    if (has('onlyInThreads') && input.onlyInThreads === false && this.config.onlyInThreads) {
+      refuse('onlyInThreads')
+    }
+    if (has('blockedUsers')) {
+      const next = new Set(idList(input.blockedUsers))
+      if (this.config.blockedUsers.some((id) => !next.has(id))) {
+        refuse('blockedUsers')
+      }
+    }
+    for (const key of ['allowedUsers', 'allowedRoles'] as const) {
+      if (!has(key)) {
+        continue
+      }
+      const previous = this.config[key]
+      const next = idList(input[key])
+      if (previous.length > 0 && (next.length === 0 || next.some((id) => !previous.includes(id)))) {
+        refuse(key)
+      }
+    }
   }
 
   private async saveConfig(input: Partial<FluxerConfig>): Promise<FluxerState> {
@@ -1683,7 +1737,7 @@ class FluxerPlugin {
     if (Array.isArray(raw.allowedChannels) && raw.allowedChannels.some((id) => !ID_PATTERN.test(String(id)))) {
       throw hostCode('invalid_params', 'Channel ids are digits only')
     }
-    for (const key of ['dmAllowedUsers', 'ownerUsers'] as const) {
+    for (const key of ['dmAllowedUsers', 'ownerUsers', 'allowedUsers', 'allowedRoles', 'blockedUsers'] as const) {
       if (raw[key] !== undefined && !Array.isArray(raw[key])) {
         throw hostCode('invalid_params', `${key} is a list of user ids`)
       }

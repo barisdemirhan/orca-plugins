@@ -21,7 +21,11 @@ export default defineCheck({
         workspaceId: 'ws-1',
         agent: 'codex',
         allowedChannels: ['123456789012345678'],
-        dmAllowedUsers: ['223456789012345678']
+        dmAllowedUsers: ['223456789012345678'],
+        onlyInThreads: false,
+        allowedUsers: [],
+        allowedRoles: ['323456789012345678'],
+        blockedUsers: []
       }
     }
   },

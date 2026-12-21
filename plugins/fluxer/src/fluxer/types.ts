@@ -53,6 +53,7 @@ export type ReactionEvent = {
   message_id: string
   guild_id?: string | null
   emoji: { id?: string | null; name: string }
+  member?: { roles?: string[] } | null
 }
 
 export type FluxerChannel = {

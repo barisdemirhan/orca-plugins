@@ -18,6 +18,13 @@ export type FluxerConfig = {
   allowedChannels: string[]
   /** When non-empty and DMs are on, only DMs from these Fluxer user ids wake the bot. */
   dmAllowedUsers: string[]
+  /** Channel messages only: wake the bot only inside threads. Off by default. */
+  onlyInThreads: boolean
+  /** "Who can ask" in channels: when this or allowedRoles is non-empty, only these users (and owners) or holders of a listed role wake the bot. */
+  allowedUsers: string[]
+  allowedRoles: string[]
+  /** These users never wake the bot, in channels or DMs. */
+  blockedUsers: string[]
   /** Fluxer user ids whose wakes may use the admin tools; empty: admin tools are off. */
   ownerUsers: string[]
   /** The Fluxer application id, when `/applications/@me` cannot be read; used for the invite link. */

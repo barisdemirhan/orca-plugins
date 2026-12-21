@@ -33,6 +33,11 @@ const webhookDraft = atom<string | null>(null)
 const secretDraft = atom('')
 const channelsDraft = atom<string | null>(null)
 const dmUsersDraft = atom<string | null>(null)
+const askerDrafts = {
+  allowedUsers: atom<string | null>(null),
+  allowedRoles: atom<string | null>(null),
+  blockedUsers: atom<string | null>(null)
+}
 const instructionsDraft = atom<string | null>(null)
 const orcaBotDraft = atom<string | null>(null)
 const avatarPathDraft = atom<string | null>(null)
@@ -263,6 +268,27 @@ function AgentSettings({ current }: { current: FluxerState }) {
   )
 }
 
+function AskerInput({ field, label, current }: { field: keyof typeof askerDrafts; label: string; current: FluxerState }) {
+  const draft = askerDrafts[field]
+  const value = read(draft) ?? current.config[field].join(', ')
+  return (
+    <Stack gap="sm">
+      <Input
+        label={label}
+        value={value}
+        placeholder="123456789012345678, …"
+        onChange={(text) => set(draft, text)}
+        onSubmit={(text) => void save({ [field]: ids(text) }).then((ok) => ok && set(draft, null))}
+      />
+      {read(draft) !== null ? (
+        <Button variant="outline" onPress={() => void save({ [field]: ids(read(draft) ?? '') }).then((ok) => ok && set(draft, null))}>
+          Save
+        </Button>
+      ) : null}
+    </Stack>
+  )
+}
+
 function TriggerCard({ current }: { current: FluxerState }) {
   const config = current.config
   const channels = read(channelsDraft) ?? config.allowedChannels.join(', ')
@@ -335,6 +361,14 @@ function TriggerCard({ current }: { current: FluxerState }) {
             Save DM users
           </Button>
         ) : null}
+        <Switch
+          label="In channels, wake only inside threads"
+          checked={config.onlyInThreads}
+          onChange={(value) => void save({ onlyInThreads: value })}
+        />
+        <AskerInput field="allowedUsers" label="Who can ask: these users (ids; empty with no roles: everyone; owners always can)" current={current} />
+        <AskerInput field="allowedRoles" label="Who can ask: members with these roles (role ids; empty: any role)" current={current} />
+        <AskerInput field="blockedUsers" label="Never answer these users (ids, in channels and DMs)" current={current} />
         {current.lastWake ? (
           <Text size="xs" muted={current.lastWake.ok} tone={current.lastWake.ok ? undefined : 'danger'}>
             Last: {current.lastWake.kind} from {current.lastWake.author} at {new Date(current.lastWake.at).toLocaleTimeString()}

@@ -14,6 +14,23 @@ export type FilterConfig = {
   allowedChannels: ReadonlySet<string>
   /** Only DMs from these user ids wake the bot; an empty set means no DM does. */
   dmAllowedUsers: ReadonlySet<string>
+  /** Channel messages only: when true, the bot wakes only inside threads (Discord automation `inThread`). */
+  onlyInThreads?: boolean
+  /** Channel messages only: when either set is non-empty, the author must be listed or hold a listed role. */
+  allowedUsers?: ReadonlySet<string>
+  allowedRoles?: ReadonlySet<string>
+  /** Users who never wake the bot, in channels or DMs (Discord automation `exceptFrom`). Wins over every allow-list. */
+  blockedUsers?: ReadonlySet<string>
+}
+
+/** Whether `userId`, holding `roles`, passes the "who can ask" lists; true when no list is set. */
+export function mayAsk(config: FilterConfig, userId: string, roles: readonly string[] | undefined): boolean {
+  const users = config.allowedUsers
+  const allowed = config.allowedRoles
+  if ((users?.size ?? 0) === 0 && (allowed?.size ?? 0) === 0) {
+    return true
+  }
+  return Boolean(users?.has(userId)) || (roles ?? []).some((role) => allowed?.has(role))
 }
 
 export type Wake = { kind: WakeKind; message: MessageCreateEvent; text: string }
@@ -38,6 +55,9 @@ export function classifyMessage(message: MessageCreateEvent, config: FilterConfi
   if (config.ignoreBots && (author.bot || message.webhook_id)) {
     return null
   }
+  if (config.blockedUsers?.has(author.id)) {
+    return null
+  }
   const text = stripMention(message.content ?? '', config.botUserId)
   // A message without a guild is a DM; the gateway may leave `channel_type` out.
   const isDm =
@@ -52,6 +72,12 @@ export function classifyMessage(message: MessageCreateEvent, config: FilterConfi
     return { kind: 'dm', message, text }
   }
   if (config.allowedChannels.size > 0 && !config.allowedChannels.has(message.channel_id)) {
+    return null
+  }
+  if (config.onlyInThreads && !isThreadChannel(message.channel_type)) {
+    return null
+  }
+  if (!mayAsk(config, author.id, message.member?.roles)) {
     return null
   }
   if (mentionsUser(message, config.botUserId)) {

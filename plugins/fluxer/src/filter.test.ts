@@ -30,6 +30,42 @@ function message(overrides: Partial<MessageCreateEvent> = {}): MessageCreateEven
 
 const kind = (msg: MessageCreateEvent, cfg = config()): string | null => classifyMessage(msg, cfg)?.kind ?? null
 
+describe('who can ask, threads only and blocked users', () => {
+  const mention = { content: '<@100> hi', mentions: [{ id: BOT, username: 'orcabot' }] }
+
+  test('with none of the lists set, everything wakes as before', () => {
+    assert.equal(kind(message(mention)), 'mention')
+    assert.equal(kind(message(mention), config({ allowedUsers: new Set(), allowedRoles: new Set(), blockedUsers: new Set() })), 'mention')
+  })
+
+  test('onlyInThreads wakes only inside a thread and never touches DMs', () => {
+    const only = config({ onlyInThreads: true })
+    assert.equal(kind(message(mention), only), null)
+    assert.equal(kind(message({ ...mention, channel_type: 11 }), only), 'mention')
+    assert.equal(kind(message({ guild_id: null, channel_type: 1 }), only), 'dm')
+  })
+
+  test('allowedUsers and allowedRoles: listed user or listed role passes, others do not', () => {
+    const cfg = config({ allowedUsers: new Set(['5']), allowedRoles: new Set(['r1']) })
+    assert.equal(kind(message(mention), cfg), null)
+    assert.equal(kind(message({ ...mention, author: { id: '5', username: 'x' } }), cfg), 'mention')
+    assert.equal(kind(message({ ...mention, member: { roles: ['r9', 'r1'] } }), cfg), 'mention')
+    assert.equal(kind(message({ ...mention, member: { roles: ['r9'] } }), cfg), null)
+    assert.equal(kind(message({ ...mention, member: null }), cfg), null)
+    // Roles alone, users alone.
+    assert.equal(kind(message({ ...mention, member: { roles: ['r1'] } }), config({ allowedRoles: new Set(['r1']) })), 'mention')
+    assert.equal(kind(message(mention), config({ allowedUsers: new Set(['5']) })), null)
+  })
+
+  test('the lists do not touch DMs; blockedUsers does, and wins over an allow-list', () => {
+    const dm = message({ guild_id: null, channel_type: 1 })
+    assert.equal(kind(dm, config({ allowedUsers: new Set(['5']) })), 'dm')
+    assert.equal(kind(dm, config({ blockedUsers: new Set(['1']) })), null)
+    assert.equal(kind(message(mention), config({ allowedUsers: new Set(['1']), blockedUsers: new Set(['1']) })), null)
+    assert.equal(kind(message(mention), config({ blockedUsers: new Set(['2']) })), 'mention')
+  })
+})
+
 describe('classifyMessage', () => {
   test('a mention wakes the bot with the mention stripped from the text', () => {
     const wake = classifyMessage(

@@ -33,6 +33,7 @@ Usage:
   fluxer-setup [install] --bot <Orca bot> [options]   set up, or finish a half-done setup
   fluxer-setup status    --bot <Orca bot> [options]   what is set up and what is missing
   fluxer-setup owner     --bot <Orca bot> [options]   pair the first owner (owner status: show owners)
+  fluxer-setup access    --bot <Orca bot> [options]   who can wake the bot in channels (show, or narrow with the options below)
   fluxer-setup identity  --bot <Orca bot> [options]   apply the Orca bot's name and avatar again
   fluxer-setup reset     --bot <Orca bot> [options]   remove everything this setup added (run it before deleting the bot;
                                                       after that it still clears the plugin's own state)
@@ -43,6 +44,11 @@ Options:
   --setup-url <url>     the plugin's setup address when it is not on 127.0.0.1:${PLUGIN_PORT}
   --server <url>        the Fluxer instance (default: keep the current one, first time https://fluxer.com)
   --plugin <key>        the plugin key, when more than one Fluxer plugin is installed
+  --in-threads <on|off> access: wake only inside threads (off: anywhere the bot may listen)
+  --users <ids|none>    access: only these users (and owners) may ask in channels
+  --roles <ids|none>    access: only members with these role ids may ask in channels
+  --block <ids|none>    access: these users never wake the bot, in channels or DMs
+                        (this command can narrow access; widening is done in the Fluxer panel in Orca)
   --no-wait             print the owner code and exit instead of waiting for the DM
 
 Secrets are typed hidden, or read from FLUXER_BOT_TOKEN, FLUXER_WEBHOOK_URL and
@@ -54,7 +60,7 @@ class SetupError extends Error {}
 
 function parseArgs(argv) {
   const options = { words: [], wait: true }
-  const takes = { '--bot': 'bot', '--environment': 'environment', '--ssh': 'ssh', '--setup-url': 'setupUrl', '--server': 'server', '--plugin': 'plugin' }
+  const takes = { '--bot': 'bot', '--environment': 'environment', '--ssh': 'ssh', '--setup-url': 'setupUrl', '--server': 'server', '--plugin': 'plugin', '--in-threads': 'inThreads', '--users': 'users', '--roles': 'roles', '--block': 'block' }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     const [flag, inline] = arg.startsWith('--') && arg.includes('=') ? [arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)] : [arg, undefined]
@@ -756,6 +762,39 @@ async function reset(ctx, options) {
   out('  The Fluxer plugin stays installed; remove it with: orca plugin uninstall ' + ctx.plugin.pluginKey)
 }
 
+function idsOption(name, value) {
+  if (value === 'none') return []
+  const list = value.split(/[\s,]+/).filter(Boolean)
+  if (list.length === 0 || list.some((id) => !/^[0-9]{1,20}$/.test(id))) {
+    throw new SetupError(`${name} takes Fluxer ids (digits, comma separated) or none`)
+  }
+  return list
+}
+
+async function access(ctx, options) {
+  const patch = {}
+  if (options.inThreads !== undefined) {
+    if (!['on', 'off'].includes(options.inThreads)) throw new SetupError('--in-threads takes on or off')
+    patch.onlyInThreads = options.inThreads === 'on'
+  }
+  if (options.users !== undefined) patch.allowedUsers = idsOption('--users', options.users)
+  if (options.roles !== undefined) patch.allowedRoles = idsOption('--roles', options.roles)
+  if (options.block !== undefined) patch.blockedUsers = idsOption('--block', options.block)
+  let state
+  if (Object.keys(patch).length > 0) {
+    state = await ctx.setup.call('config.save', patch)
+    done('saved')
+  } else {
+    state = await ctx.setup.call('state.get')
+  }
+  const list = (ids) => (ids.length ? ids.join(', ') : 'none')
+  const c = state.config
+  out(`Wake only inside threads: ${c.onlyInThreads ? 'on' : 'off'}`)
+  out(`Only these users (and owners) may ask: ${list(c.allowedUsers)}`)
+  out(`Only these roles may ask: ${list(c.allowedRoles)}`)
+  out(`Never answer: ${list(c.blockedUsers)}`)
+}
+
 async function main() {
   const options = parseArgs(process.argv.slice(2))
   if (options.help) {
@@ -763,7 +802,7 @@ async function main() {
     return
   }
   const [command = 'install', sub] = options.words
-  if (!['install', 'status', 'owner', 'identity', 'reset'].includes(command)) {
+  if (!['install', 'status', 'owner', 'identity', 'access', 'reset'].includes(command)) {
     throw new SetupError(`Unknown command ${command}. See fluxer-setup --help`)
   }
   const ctx = await context(options, { allowMissingBot: command === 'reset' })
@@ -772,6 +811,7 @@ async function main() {
     else if (command === 'status') await summary(ctx, options)
     else if (command === 'reset') await reset(ctx, options)
     else if (command === 'identity') await stepIdentity(ctx)
+    else if (command === 'access') await access(ctx, options)
     else if (command === 'owner' && sub === 'status') {
       const owner = await ctx.setup.call('owner.status')
       out(owner.users.length ? `Owners: ${owner.users.map((user) => `${user.name ?? '?'} (${user.id})`).join(', ')}` : 'No owner yet: the admin tools are off.')

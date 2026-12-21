@@ -473,6 +473,53 @@ describe('worker', () => {
     assert.match(String(notice.body), /"message_id":"400"/)
   })
 
+  test('/setup may narrow who can wake the bot but not widen it; the panel does both', async () => {
+    const { worker: w } = await start({ config: {} })
+    const code = await setupSession(w)
+    const run = (input: unknown) => post(w, '/setup', { session: code, action: 'config.save', input })
+    // Old configs without the fields behave as today.
+    const first = (await w.request('state.get')) as { config: Record<string, unknown> }
+    assert.equal(first.config.onlyInThreads, false)
+    assert.deepEqual(first.config.allowedRoles, [])
+
+    assert.equal((await run({ onlyInThreads: true, allowedRoles: ['11', '12'], allowedUsers: ['5'], blockedUsers: ['9'] })).status, 200)
+    for (const widen of [{ onlyInThreads: false }, { allowedRoles: ['11', '13'] }, { allowedRoles: [] }, { allowedUsers: [] }, { blockedUsers: [] }]) {
+      const refused = await run(widen)
+      assert.equal(refused.status, 400, JSON.stringify(widen))
+      assert.match(String(refused.json.error), /can only narrow/)
+    }
+    assert.equal((await run({ allowedRoles: ['11'], blockedUsers: ['9', '10'] })).status, 200)
+    // The panel's save is unrestricted.
+    const saved = (await w.request('config.save', { allowedRoles: [], onlyInThreads: false })) as { config: { allowedRoles: string[] } }
+    assert.deepEqual(saved.config.allowedRoles, [])
+    await assert.rejects(w.request('config.save', { allowedRoles: ['admins'] }), /digits/)
+  })
+
+  test('a mention from a user who may not ask is ignored; a role holder is answered', async () => {
+    const { worker: w, requests, sockets } = await start({
+      token: 'test-token',
+      config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude', allowedRoles: ['77'] }
+    })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: { ...mention, id: '801' } })
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 3, d: { ...mention, id: '802', member: { roles: ['77'] } } })
+    await until(() => reactions(requests).length === 1, 'one reaction')
+    assert.deepEqual(reactions(requests), ['PUT /api/v1/channels/200/messages/802/reactions/👀/@me'])
+    assert.equal(w.host.callsOf('agent.launch').length, 1)
+  })
+
+  test('an owner may always ask in a channel, even with a role list that does not include them', async () => {
+    const { worker: w, sockets } = await start({
+      token: 'test-token',
+      config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude', allowedRoles: ['77'], ownerUsers: ['1'] }
+    })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: { ...mention, id: '811' } })
+    await until(() => w.host.callsOf('agent.launch').length === 1, 'the owner wake')
+  })
+
   test('webhook path: posts the event to the configured URL with a Standard Webhooks signature', async () => {
     const { worker: w, requests, sockets } = await start({
       token: 'test-token',
