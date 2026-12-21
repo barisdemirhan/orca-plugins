@@ -53,7 +53,7 @@ Son olarak komut, botun genel profili için elle yapılacak tek adımı yazar ve
 | --- | --- |
 | `fluxer-setup status --bot Hoshi` | Neyin kurulu, neyin eksik olduğunu gösterir. |
 | `fluxer-setup owner --bot Hoshi` | İlk sahip için eşleştirme kodu üretir; sahip varsa panel yolunu söyler. `owner status` sahipleri listeler. |
-| `fluxer-setup access --bot Hoshi` | Kanalda kimin botu uyandırabileceğini gösterir; `--in-threads on`, `--users <id,…>`, `--roles <id,…>`, `--block <id,…>` (`none` listeyi boşaltır) ile daraltır. Genişletme yalnız panelden (aşağıda). |
+| `fluxer-setup access --bot Hoshi` | Kanalda kimin botu uyandırabileceğini gösterir; `--in-threads on`, `--users <id,…>`, `--roles <id,…>`, `--block <id,…>` (engel listesine ekler) ile daraltır. Genişletme yalnız panelden (aşağıda). |
 | `fluxer-setup identity --bot Hoshi` | Orca botunun adını ve avatarını yeniden uygular. |
 | `fluxer-setup reset --bot Hoshi` | Kurulumun eklediği her şeyi kaldırır (aşağıda). |
 
@@ -61,7 +61,7 @@ Hepsi `--environment <ad> --ssh <sunucu>` alır. `--setup-url` eklentinin kurulu
 
 ### Sıfırlama
 
-`fluxer-setup reset --bot Hoshi` şunları kaldırır ve kaldırdıklarını listeler: `Fluxer · Hoshi` otomasyonu, botun `fluxer` aracı ve oturumu, eklentinin ayarları, bot token'ı, imza sırrı, MCP oturumları, sahipler ve bekleyen eşleştirme kodu.
+`fluxer-setup reset --bot Hoshi` şunları kaldırır ve kaldırdıklarını listeler: `Fluxer · Hoshi` otomasyonu, botun `fluxer` aracı ve oturumu, eklentinin ayarları, bot token'ı, imza sırrı, MCP oturumları, sahipler, bekleyen eşleştirme kodu ve indirilen ekler.
 
 Baştan kurmak için önce `fluxer-setup reset`, sonra `fluxer-setup` çalıştırın; sahipler de silindiği için yeni kurulum yeniden ilk sahibi eşleştirir.
 
@@ -106,6 +106,7 @@ Sahip, botun yönetim araçlarını kullanabilen Fluxer kullanıcısıdır. Sahi
 - **Kodu DM ile gönderin.** Kanalda yazılan kod, o kanaldaki herkesin gözü önünde kullanılır ya da iptal olur. Bot bir kanalda mesaj içeriğini göremiyorsa (kanal izni ya da Message Content intent'i yoksa) oradaki kodu fark edemez ve iptal edemez; bu yüzden kodu her zaman DM ile gönderin.
 - **Araçlar:** `fluxer_admin_list` (kanalları ve üyeleri listeler), `fluxer_channel_create`, `fluxer_channel_edit`, `fluxer_role_set`, `fluxer_pin`, `fluxer_message_remove`, `fluxer_invite_create`.
 - **Yetki:** Ajan bu araçları yalnız sahibin gönderdiği bir mesajla uyandığında kullanabilir. O uyandırmayla bir `admin_grant` gelir; izin o mesaja, o yazara ve onu ilk kullanan MCP oturumuna bağlıdır ve 10 dakika geçerlidir. Aynı oturum o süre içinde birden çok işlem yapabilir ("üç kanal aç" gibi), başka bir oturum, başka birinin mesajı, başka bir mesajın izni ya da süresi geçmiş bir izin reddedilir. `fluxer-setup` otomasyonu her uyandırmayı yeni bir sohbette (`--runs-in new`) başlatır, böylece izin sonraki uyandırmalara taşınmaz.
+- **Seçenek tıklaması yetki vermez:** `kind: "choice"` uyandırması, tıklayan sahip olsa da `admin_grant` taşımaz; seçeneğin metnini ajan yazmıştır. Yönetim işlemi için sahip isteğini mesaj olarak yazar.
 - **Sınır:** Yetki, sahibin mesajından sonra ajanın okuduğu içerikteki talimatlara karşı koruma sağlamaz. Sahip "şu kanalı oku ve özetle" dediğinde o kanalda yazan biri ajana yönetim işlemi yaptırmaya çalışabilir; izin süresince ajan bunu sahibin isteği sanabilir. Yönetim isteklerini dar tutun.
 - Fluxer bir işlemi 403 ile reddederse araç hangi iznin eksik olduğunu söyler.
 
@@ -126,16 +127,18 @@ Bot şu durumlarda Orca botunu uyandırır: bottan bahsedildiğinde, botun mesaj
   - `onlyInThreads`: kanallarda bot yalnız konu içinde uyanır (DM'ler etkilenmez).
   - `allowedUsers` / `allowedRoles`: biri doluysa kanalda yalnız listedeki kullanıcılar, sahipler ve listedeki bir role sahip üyeler botu uyandırır. Rol, Fluxer'ın `MESSAGE_CREATE` olayındaki `member.roles` alanından okunur; rol bilgisi gelmeyen olay (ör. bazı tepki olayları) rol listesi doluyken geçmez. DM izin listesi (`dmAllowedUsers`) ve sahip kodu eskisi gibi çalışır.
   - `blockedUsers`: bu kullanıcılar kanalda da DM'de de botu uyandıramaz; her izin listesinden önce gelir.
-  - `fluxer-setup access` yalnız daraltabilir (sahip listesi gibi, gevşetme paneldendir): `onlyInThreads` kapatılamaz, engel listesinden ve izin listelerinden kişi çıkarılamaz, dolu bir izin listesi boşaltılamaz.
+  - `fluxer-setup access` yalnız daraltabilir (sahip listesi gibi, gevşetme paneldendir): `onlyInThreads` kapatılamaz, engel listesinden kimse çıkarılamaz. İki izin listesi birlikte çalışır (kullanıcı listesinde **ya da** bir rolde olmak yeter), bu yüzden biri doluyken hiçbirine yeni kimlik eklenemez; dolu listeden kimlik çıkarılabilir ama liste boşaltılamaz. `--users` ve `--roles` listenin yeni hâlidir, `--block` mevcut engel listesine ekler. Komut, bu alanları tanımayan eski bir eklentide hiçbir şey değiştirmeden "eklentiyi güncelleyin" der.
+  - Kimlikler metin olarak gönderilir ve her liste en çok 100 kimlik tutar; geçersiz ya da fazla kimlik atılmaz, kayıt reddedilir.
+  - Daraltma kuralı yalnız bu dört ayarı kapsar. Kurulum ucu (`/setup`), 0.3.1'deki gibi `allowedChannels` listesini boşaltabilir ve `ignoreBots`'u kapatabilir: panelsiz sunucuda bu ayarları değiştirmenin tek yolu budur. Yani o sunucuda kabuk erişimi olan biri (kandırılmış bir ajan dahil), geçerli bir kurulum koduyla bu iki ayarı gevşetebilir.
   Örnek: `fluxer-setup access --bot Hoshi --in-threads on --roles 323456789012345678 --block 999888777666555444`.
 - **0.2.x'ten yükseltirken:** 0.2.x'te boş `dmAllowedUsers` "herkes" demekti; 0.3.0'da "yalnız sahipler" demek. Herkesten DM almak isteyen kurulumlar kişileri panelden listeye eklemeli.
 - **`webhook.call` ve Orca Cloud:** Uyandırma Orca Cloud üzerinden gider. Her isteğin gövdesi (Fluxer mesajı ve yazarı) bulutta 7 gün tutulur. Bunu istemiyorsanız panelden `agent.launch` yolunu seçin; o yol bu bilgisayarda sade bir ajan başlatır, bir Orca botu değil.
 - Ajana yanıtını `fluxer_post` ile `reply_to` vererek aynı konuya yazması söylenir. 👀 iletildiğini, ✅ yanıtlandığını gösterir.
 
-- **Yazıyor göstergesi (0.4.0):** Bot uyandıktan sonra ajan yanıtlayana kadar (en çok 10 dakika) kanalda "yazıyor…" gösterir; `agent.launch` yolunda ajan bitince, `webhook.call` yolunda botun `fluxer_post` yanıtıyla kesilir.
-- **Seçenekler (0.4.0):** Fluxer mesajlarında düğme yoktur. `fluxer_post`'a `choices` verilirse bot mesajın altına 1️⃣…5️⃣ tepkilerini koyar; izinli biri birine tıklayınca ajan, seçeneğin metniyle (`kind: "choice"`) uyandırılır. Mesaj başına ilk tıklama sayılır; teklif 1 saat geçerlidir.
+- **Yazıyor göstergesi (0.4.0):** Bot uyandıktan sonra ajan yanıtlayana kadar (en çok 10 dakika) kanalda "yazıyor…" gösterir; `agent.launch` yolunda ajan bitince, `webhook.call` yolunda botun `fluxer_post` yanıtıyla kesilir. Ajan konudan ayrılırsa o konunun bekleyen yanıtları da kapanır.
+- **Seçenekler (0.4.0):** Fluxer mesajlarında düğme yoktur. `fluxer_post`'a `choices` verilirse bot seçenekleri mesajın sonuna numaralı satırlar (`1️⃣ …`) olarak yazar ve altına aynı tepkileri koyar; izinli biri birine tıklayınca ajan, seçeneğin metniyle (`kind: "choice"`) uyandırılır. Mesaj başına ilk tıklama sayılır; teklif 1 saat geçerlidir. `ignoreBots` açıkken bot tıklamaları sayılmaz. Tepki eklenemezse (ör. izin yok) araç hata vermez: mesaj kimliklerini bir `warning` ile döndürür.
 
-Ajan araçları: `fluxer_find`, `fluxer_read`, `fluxer_post` (konu açma, 4000 karakterde bölme, en çok 10 MB dosya, `embeds` ile kart, `choices` ile tepki seçenekleri), `fluxer_download` (mesajın eklerini bu bilgisayara kaydeder, dosya başına 25 MB; yalnız mesajın kendi ekleri), `fluxer_react`, `fluxer_edit` ve `fluxer_delete` (yalnız botun kendi mesajları), `fluxer_leave_thread`.
+Ajan araçları: `fluxer_find`, `fluxer_read`, `fluxer_post` (konu açma, 4000 karakterde bölme, en çok 10 MB dosya, `embeds` ile kart, `choices` ile tepki seçenekleri), `fluxer_download` (mesajın eklerini bu bilgisayara kaydeder, dosya başına 25 MB; yalnız mesajın kendi ekleri; dosyalar `~/.orca/fluxer/downloads/<mesaj>/<ek kimliği>-<ad>` altına yazılır, `fluxer_post` ile geri gönderilebilir ve `plugin.reset` ile silinir), `fluxer_react`, `fluxer_edit` ve `fluxer_delete` (yalnız botun kendi mesajları), `fluxer_leave_thread`.
 
 ### Slack / Discord ile karşılaştırma
 
@@ -147,7 +150,7 @@ Ajan araçları: `fluxer_find`, `fluxer_read`, `fluxer_post` (konu açma, 4000 k
 | Düğmeli seçenek (`--choice`) | Düğme yok; `choices` ile sayı tepkileri |
 | Dosya gönderme / indirme | `fluxer_post` `files`, `fluxer_download` |
 | 👀 / ✅ tepkileri | Aynı |
-| Konudan ayrılma | `fluxer_leave_thread`: konuya kısa bir onay satırı yazar, sonra ayrılır; biri botu anınca yeniden takip eder |
+| Konudan ayrılma | `fluxer_leave_thread`: takip ettiği konuya kısa bir onay satırı yazar, sonra ayrılır; biri botu anınca yeniden takip eder |
 | Mesaj düzenleme | Yok sayılır (Orca'nın yerel bağlayıcıları da düzenleme olayını işlemez) |
 | Mesaj silme | Bekleyen yanıt, yazıyor göstergesi, sunulan seçenekler ve gelen kutusu kaydı silinir |
 | Tam HTML sayfa | `fluxer_post`, `html` çitindeki tam belgeyi `.html` ek olarak yollar; parçacıklar satır içinde kalır |

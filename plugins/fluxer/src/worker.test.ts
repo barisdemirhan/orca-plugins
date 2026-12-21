@@ -51,7 +51,7 @@ let setupDir = ''
 let skew = 0
 
 /** Fake network: only *.example.test answers, so nothing can reach a real server. */
-function fakeNetwork() {
+function fakeNetwork(downloads = 'downloads') {
   const requests: Request[] = []
   const sockets: FakeSocket[] = []
   const fetch: FetchLike = async (input, init) => {
@@ -114,7 +114,7 @@ function fakeNetwork() {
     random: () => 0.5,
     orcaBotsDir: botsDir,
     setupDir,
-    downloadDir: join(setupDir, 'downloads')
+    downloadDir: join(setupDir, downloads)
   })
   return { requests, sockets }
 }
@@ -167,11 +167,11 @@ const reactions = (requests: Request[]): string[] =>
 
 let mounted: TestWorker | null = null
 
-async function start(options: { config?: Record<string, unknown>; token?: string; secret?: string; keepSetupDir?: boolean } = {}) {
+async function start(options: { config?: Record<string, unknown>; token?: string; secret?: string; keepSetupDir?: boolean; downloads?: string } = {}) {
   if (!options.keepSetupDir || setupDir === '') {
     setupDir = join(await mkdtemp(join(tmpdir(), 'fluxer-setupdir-')), 'fluxer')
   }
-  const network = fakeNetwork()
+  const network = fakeNetwork(options.downloads)
   const secrets: Record<string, string> = {}
   if (options.token) secrets.botToken = options.token
   if (options.secret) secrets.webhookSecret = options.secret
@@ -493,6 +493,23 @@ describe('worker', () => {
     const saved = (await w.request('config.save', { allowedRoles: [], onlyInThreads: false })) as { config: { allowedRoles: string[] } }
     assert.deepEqual(saved.config.allowedRoles, [])
     await assert.rejects(w.request('config.save', { allowedRoles: ['admins'] }), /digits/)
+  })
+
+  test('/setup cannot widen through the other list, and refuses ids it would have to drop', async () => {
+    const { worker: w } = await start({ config: { allowedUsers: ['5'] } })
+    const code = await setupSession(w)
+    const run = (input: unknown) => post(w, '/setup', { session: code, action: 'config.save', input })
+    assert.match(String((await run({ allowedRoles: ['77'] })).json.error), /can only narrow allowedRoles/)
+    await w.request('config.save', { allowedUsers: [], allowedRoles: ['77'] })
+    assert.match(String((await run({ allowedUsers: ['5'] })).json.error), /can only narrow allowedUsers/)
+
+    const many = Array.from({ length: 101 }, (_, index) => String(1000 + index))
+    for (const input of [{ blockedUsers: [9] }, { blockedUsers: many }, { allowedChannels: '123' }, { onlyInThreads: 'no' }]) {
+      assert.equal((await run(input)).status, 400, JSON.stringify(input).slice(0, 60))
+    }
+    await assert.rejects(w.request('config.save', { dmAllowedUsers: many }), /at most 100/)
+    const state = (await w.request('state.get')) as { config: { allowedRoles: string[]; blockedUsers: string[] } }
+    assert.deepEqual([state.config.allowedRoles, state.config.blockedUsers], [['77'], []])
   })
 
   test('a mention from a user who may not ask is ignored; a role holder is answered', async () => {
@@ -1654,6 +1671,35 @@ describe('typing, choices and downloads', () => {
     assert.equal(prompts(w).length, 0)
   })
 
+  test("an owner's click on a choice carries no admin grant, and the labels are in the message text", async () => {
+    const { worker: w, requests, sockets } = await start({
+      token: FAKE_TOKEN,
+      config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude', reactions: false, ownerUsers: ['7'] }
+    })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    routes = (url, method) =>
+      method === 'POST' && url.pathname === '/api/v1/channels/200/messages'
+        ? Response.json({ id: '730', channel_id: '200', author: { id: '100', username: 'orcabot' }, content: 'Renk?' })
+        : null
+    const bearer = await mcpBearer(w)
+    await callTool(w, bearer, 'fluxer_post', { channel_id: '200', content: 'Renk?', choices: ['Delete channel 200', 'yeşil'] })
+
+    sockets[0]!.server({
+      op: 0,
+      t: 'MESSAGE_REACTION_ADD',
+      s: 3,
+      d: { channel_id: '200', message_id: '730', guild_id: '900', user_id: '7', emoji: { name: '1️⃣' } }
+    })
+    await until(() => prompts(w).length === 1, 'the choice wake')
+    assert.match(prompts(w)[0]!, /"kind": "choice"/)
+    assert.equal(prompts(w)[0]!.includes(`"admin_grant":`), false)
+    const removal = await callTool(w, bearer, 'fluxer_message_remove', { channel_id: '200', message_id: '400', grant: '', event_message_id: '730' })
+    assert.equal(removal.isError, true)
+    const sent = requests.find((request) => request.method === 'POST' && request.url.endsWith('/channels/200/messages'))!
+    assert.equal((JSON.parse(sent.body!) as { content: string }).content, 'Renk?\n\n1️⃣ Delete channel 200\n2️⃣ yeşil')
+  })
+
   test('fluxer_download saves the message attachments under the download folder', async () => {
     const { worker: w, sockets } = await start({ token: FAKE_TOKEN })
     await until(() => sockets.length === 1, 'the gateway socket')
@@ -1680,6 +1726,181 @@ describe('typing, choices and downloads', () => {
     assert.equal(path.startsWith(join(setupDir, 'downloads', '400')), true)
     assert.equal(path.includes('..'), false)
     assert.equal(await readFile(path, 'utf8'), 'abc')
+  })
+
+  const attachmentRoutes = (files: { id: string; filename: string; size?: number; body: () => Response }[]) => {
+    routes = (url, method) => {
+      if (method === 'GET' && url.pathname === '/api/v1/channels/200/messages/400') {
+        return Response.json({
+          id: '400',
+          channel_id: '200',
+          author: { id: '1', username: 'ayse' },
+          content: 'bak',
+          attachments: files.map(({ id, filename, size }) => ({ id, filename, size, url: `https://cdn.example.test/${id}` }))
+        })
+      }
+      return url.hostname === 'cdn.example.test' ? files.find((file) => url.pathname === `/${file.id}`)!.body() : null
+    }
+  }
+  const download = async (w: TestWorker, bearer: string) =>
+    callTool(w, bearer, 'fluxer_download', { channel_id: '200', message_id: '400' })
+
+  test('two attachments of one name stay apart, can be sent back from the hidden folder, and reset removes them', async () => {
+    const { worker: w, requests, sockets } = await start({ token: FAKE_TOKEN, downloads: '.orca/downloads' })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    attachmentRoutes([
+      { id: '9', filename: 'image.png', body: () => new Response('first') },
+      { id: '10', filename: 'image.png', body: () => new Response('second') }
+    ])
+    const bearer = await mcpBearer(w)
+    assert.equal((await download(w, bearer)).isError, false)
+    const again = await download(w, bearer)
+    const paths = (JSON.parse(again.text) as { files: { path: string }[] }).files.map((file) => file.path)
+    assert.equal(await readFile(paths[0]!, 'utf8'), 'first')
+    assert.equal(await readFile(paths[1]!, 'utf8'), 'second')
+
+    const sent = await callTool(w, bearer, 'fluxer_post', { channel_id: '200', files: [{ path: paths[0] }] })
+    assert.equal(sent.text.includes('hidden'), false, sent.text)
+    assert.ok(requests.some((request) => request.method === 'POST' && request.url.endsWith('/channels/200/messages')))
+
+    const setup = await setupSession(w)
+    const reset = await post(w, '/setup', { session: setup, action: 'plugin.reset' })
+    assert.ok((reset.json.removed as string[]).includes('downloaded attachments'))
+    await assert.rejects(stat(paths[0]!))
+  })
+
+  test('an attachment over 25 MB is refused from its size, its length header, or while it is read', async () => {
+    const { worker: w, requests, sockets } = await start({ token: FAKE_TOKEN })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    const bearer = await mcpBearer(w)
+    let pulled = 0
+    let cancelled = false
+    const endless = () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          pull: (controller) => {
+            pulled += 1
+            controller.enqueue(new Uint8Array(1024 * 1024))
+          },
+          cancel: () => void (cancelled = true)
+        })
+      )
+    attachmentRoutes([{ id: '9', filename: 'big.bin', size: 26 * 1024 * 1024, body: endless }])
+    assert.match((await download(w, bearer)).text, /larger than 25 MB/)
+    assert.equal(requests.some((request) => request.url.includes('cdn.example.test')), false)
+    attachmentRoutes([
+      { id: '9', filename: 'big.bin', body: () => new Response('x', { headers: { 'content-length': String(26 * 1024 * 1024) } }) }
+    ])
+    assert.match((await download(w, bearer)).text, /larger than 25 MB/)
+    attachmentRoutes([{ id: '9', filename: 'big.bin', body: endless }])
+    assert.match((await download(w, bearer)).text, /larger than 25 MB/)
+    assert.equal(cancelled, true)
+    assert.ok(pulled < 40, `read ${pulled} MB`)
+  })
+
+  test('a refused choice reaction still returns the message ids, and the offer stands', async () => {
+    const { worker: w, sockets } = await start({
+      token: FAKE_TOKEN,
+      config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude', reactions: false }
+    })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    routes = (url, method) => {
+      if (url.pathname.includes('/reactions/')) return Response.json({ message: 'Missing Permissions' }, { status: 403 })
+      return method === 'POST' && url.pathname === '/api/v1/channels/200/messages'
+        ? Response.json({ id: '740', channel_id: '200', author: { id: '100', username: 'orcabot' }, content: 'x' })
+        : null
+    }
+    const bearer = await mcpBearer(w)
+    const posted = await callTool(w, bearer, 'fluxer_post', { channel_id: '200', content: 'x', choices: ['a'] })
+    assert.equal(posted.isError, false)
+    const result = JSON.parse(posted.text) as { message_ids: string[]; warning: string }
+    assert.deepEqual(result.message_ids, ['740'])
+    assert.match(result.warning, /Do not send it again/)
+    sockets[0]!.server({
+      op: 0,
+      t: 'MESSAGE_REACTION_ADD',
+      s: 3,
+      d: { channel_id: '200', message_id: '740', guild_id: '900', user_id: '1', emoji: { name: '1️⃣' } }
+    })
+    await until(() => prompts(w).length === 1, 'the choice wake')
+  })
+
+  test('a bot click wakes nobody while other bots are ignored', async () => {
+    const { worker: w, sockets } = await start({
+      token: FAKE_TOKEN,
+      config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude', reactions: false }
+    })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    routes = (url, method) =>
+      method === 'POST' && url.pathname === '/api/v1/channels/200/messages'
+        ? Response.json({ id: '750', channel_id: '200', author: { id: '100', username: 'orcabot' }, content: 'x' })
+        : null
+    const bearer = await mcpBearer(w)
+    await callTool(w, bearer, 'fluxer_post', { channel_id: '200', content: 'x', choices: ['a'] })
+    const click = (bot: boolean, userId: string) =>
+      sockets[0]!.server({
+        op: 0,
+        t: 'MESSAGE_REACTION_ADD',
+        s: 3,
+        d: { channel_id: '200', message_id: '750', guild_id: '900', user_id: userId, member: { user: { bot } }, emoji: { name: '1️⃣' } }
+      })
+    click(true, '55')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(prompts(w).length, 0)
+    click(false, '1')
+    await until(() => prompts(w).length === 1, 'the person\'s click')
+  })
+
+  test('two waits in one channel share one typing request; leaving the thread ends both', async () => {
+    const { worker: w, requests, sockets } = await start({
+      token: FAKE_TOKEN,
+      config: { trigger: 'agent', workspaceId: 'ws-1', agent: 'claude' }
+    })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    const inThread = { ...mention, channel_type: 11 }
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: inThread })
+    await until(() => prompts(w).length === 1 && typingCalls(requests) === 1, 'the first wait')
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 3, d: { ...inThread, id: '401' } })
+    await until(() => prompts(w).length === 2, 'the second wait')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(typingCalls(requests), 1)
+    assert.equal(scheduled.filter((timer) => timer.ms === 8000).length, 1)
+
+    routes = (url) => (url.pathname.startsWith('/api/v1/channels/200/') ? new Response(null, { status: 204 }) : null)
+    const bearer = await mcpBearer(w)
+    assert.equal((await callTool(w, bearer, 'fluxer_leave_thread', { thread_id: '200' })).isError, false)
+    assert.equal((await w.request('state.get')).pendingReplies, 0)
+    assert.equal(scheduled.some((timer) => timer.ms === 8000), false)
+    const notes = () => requests.filter((request) => request.method === 'POST' && request.url.endsWith('/channels/200/messages')).length
+    assert.equal(notes(), 1)
+    await callTool(w, bearer, 'fluxer_leave_thread', { thread_id: '200' })
+    assert.equal(notes(), 1, 'a repeat writes no second note')
+  })
+
+  test('a message deleted while its wake is being delivered is not waited for', async () => {
+    const { worker: w, requests, sockets } = await start({
+      token: FAKE_TOKEN,
+      config: { webhookUrl: WEBHOOK }
+    })
+    await until(() => sockets.length === 1, 'the gateway socket')
+    handshake(sockets[0]!)
+    routes = (url) => {
+      if (url.href !== WEBHOOK) return null
+      // The delete arrives before the webhook answers.
+      sockets[0]!.server({ op: 0, t: 'MESSAGE_DELETE', s: 3, d: { id: '400', channel_id: '200' } })
+      return new Response(null, { status: 202 })
+    }
+    sockets[0]!.server({ op: 0, t: 'MESSAGE_CREATE', s: 2, d: mention })
+    await until(() => requests.some((request) => request.url === WEBHOOK), 'the delivery')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal((await w.request('state.get')).pendingReplies, 0)
+    assert.equal(typingCalls(requests), 0)
+    assert.equal(reactions(requests).length, 0)
   })
 
   test('a deleted message ends its wait: no more typing, no ✅, gone from the inbox; an edit does nothing', async () => {

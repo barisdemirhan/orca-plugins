@@ -98,13 +98,15 @@ function harness() {
     inbox: () => [],
     posted: (channelId, replyTo, ids) => posted.push({ channelId, replyTo, ids }),
     followThread: () => {},
-    leftThread: () => {},
+    leftThread: async () => {},
+    isFollowedThread: (threadId) => threadId === '300',
+    isDownload: () => false,
     isThread: () => false,
     readFile: async () => {
       throw new Error('readFile must not be reached')
     },
     choicesPosted: (channelId, messageId, labels) => offers.push({ channelId, messageId, labels }),
-    saveAttachment: async (messageId, filename, url) => {
+    saveAttachment: async (messageId, _attachmentId, filename, url) => {
       saved.push({ messageId, filename, url })
       return `/tmp/fluxer-downloads/${messageId}/${filename}`
     }

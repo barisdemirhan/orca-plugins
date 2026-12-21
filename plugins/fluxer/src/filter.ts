@@ -98,6 +98,10 @@ export class RecentIds {
 
   constructor(private readonly max = 1000) {}
 
+  has(id: string): boolean {
+    return this.ids.has(id)
+  }
+
   /** True the first time `id` is seen. */
   add(id: string): boolean {
     if (this.ids.has(id)) {

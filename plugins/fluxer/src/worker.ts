@@ -2,8 +2,8 @@
 // replies and followed threads, and serves the Fluxer MCP tools on 127.0.0.1.
 import { createHash, randomBytes, randomInt } from 'node:crypto'
 import { chmod, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
-import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { join, sep } from 'node:path'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import { classifyMessage, mayAsk, RecentIds, stripMention, type FilterConfig, type Wake } from './filter'
 import { FluxerGateway, realTimers, type GatewayState, type SocketFactory, type SocketLike, type Timers } from './fluxer/gateway'
@@ -135,7 +135,7 @@ export type Runtime = {
   random: () => number
   readUpload: (path: string) => Promise<Uint8Array>
   /** Fetches a Fluxer attachment and saves it; returns the path. */
-  saveDownload: (messageId: string, filename: string, data: Uint8Array) => Promise<string>
+  saveDownload: (messageId: string, attachmentId: string, filename: string, data: Uint8Array) => Promise<string>
   /** Where downloads go. */
   downloadDir: string
   /** Where the Orca bots of this host live (`~/.orca/bots`). */
@@ -149,7 +149,9 @@ export type Runtime = {
 
 async function readUpload(path: string): Promise<Uint8Array> {
   const real = await realpath(path)
-  if (!isAllowedUploadPath(real)) {
+  // Downloads sit in a hidden folder, and the bot may send back what it downloaded.
+  const downloads = await realpath(runtime.downloadDir).catch(() => null)
+  if (!isAllowedUploadPath(real) && !(downloads && isInside(real, downloads))) {
     throw new Error(`Refusing ${path}: it resolves into a hidden folder`)
   }
   const info = await stat(real)
@@ -157,6 +159,26 @@ async function readUpload(path: string): Promise<Uint8Array> {
     throw new Error(`${path} is not a file of at most 10 MB`)
   }
   return readFile(real)
+}
+
+/** True when `path` is a file under `dir` with no hidden or `..` segment below it. */
+function isInside(path: string, dir: string): boolean {
+  return path.startsWith(dir + sep) && path.slice(dir.length + 1).split(/[\\/]+/).every((part) => !part.startsWith('.'))
+}
+
+/** The body, read up to `max` bytes; null when it is longer, without holding the rest in memory. */
+async function readCapped(response: Response, max: number): Promise<Uint8Array | null> {
+  const chunks: Uint8Array[] = []
+  let total = 0
+  if (response.body) {
+    // Leaving the loop early cancels the stream.
+    for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+      total += chunk.byteLength
+      if (total > max) return null
+      chunks.push(chunk)
+    }
+  }
+  return Buffer.concat(chunks)
 }
 
 function defaultRuntime(): Runtime {
@@ -174,12 +196,16 @@ function defaultRuntime(): Runtime {
     clock: realClock,
     random: Math.random,
     readUpload,
-    downloadDir: join(tmpdir(), 'fluxer-downloads'),
-    saveDownload: async (messageId, filename, data) => {
+    // Under the user's own folder: a shared /tmp would let other local users plant files or links.
+    downloadDir: join(homedir(), '.orca', 'fluxer', 'downloads'),
+    saveDownload: async (messageId, attachmentId, filename, data) => {
       const dir = join(runtime.downloadDir, messageId)
       await mkdir(dir, { recursive: true, mode: 0o700 })
-      const path = join(dir, filename)
-      await writeFile(path, data, { mode: 0o600 })
+      await chmod(runtime.downloadDir, 0o700)
+      // The attachment id keeps two files of one name apart.
+      const path = join(dir, `${attachmentId}-${filename}`)
+      await rm(path, { force: true })
+      await writeFile(path, data, { mode: 0o600, flag: 'wx' })
       return path
     },
     orcaBotsDir: join(homedir(), '.orca', 'bots'),
@@ -228,10 +254,11 @@ export function sanitizeConfig(raw: unknown): FluxerConfig {
 }
 
 const ID_PATTERN = /^[0-9]{1,20}$/
+const MAX_IDS = 100
 
 function idList(raw: unknown): string[] {
   return Array.isArray(raw)
-    ? [...new Set(raw.filter((id): id is string => typeof id === 'string' && ID_PATTERN.test(id)))].slice(0, 100)
+    ? [...new Set(raw.filter((id): id is string => typeof id === 'string' && ID_PATTERN.test(id)))].slice(0, MAX_IDS)
     : []
 }
 
@@ -290,6 +317,7 @@ type Pending = {
   createdAt: number
   /** False when the wake came from a click on the bot's own message: no 👀/✅ there. */
   reactions: boolean
+  typingUntil: number
 }
 
 type ChoiceOffer = { channelId: string; labels: string[]; createdAt: number }
@@ -321,6 +349,8 @@ class FluxerPlugin {
   private setupSession: { key: string; expiresAt: number } | null = null
   private setupExpiryTimer: unknown = null
   private readonly recent = new RecentIds()
+  /** Deleted messages, so a wake still being delivered does not start waiting for an answer. */
+  private readonly deleted = new RecentIds()
   private readonly wakeWindow = new SlidingWindow(WAKES_PER_MINUTE, 60_000)
   private inbox: WakeEvent[] = []
   private readonly pending = new Map<string, Pending>()
@@ -356,11 +386,14 @@ class FluxerPlugin {
       inbox: () => this.inbox,
       posted: (channelId, replyTo) => this.onPosted(channelId, replyTo),
       followThread: (threadId) => this.follow(threadId),
-      leftThread: (threadId) => this.unfollow(threadId),
+      leftThread: (threadId) => this.leaveThreadState(threadId),
+      isFollowedThread: (threadId) => this.followed.has(threadId),
       isThread: (channelId) => isThreadChannel(this.channelTypes.get(channelId)),
       readFile: (path) => runtime.readUpload(path),
       choicesPosted: (channelId, messageId, labels) => this.offerChoices(channelId, messageId, labels),
-      saveAttachment: (messageId, filename, url) => this.saveAttachment(messageId, filename, url)
+      saveAttachment: (messageId, attachmentId, filename, url, size) =>
+        this.saveAttachment(messageId, attachmentId, filename, url, size),
+      isDownload: (path) => isInside(path, runtime.downloadDir)
     }), ...adminTools]
   }
 
@@ -609,6 +642,9 @@ class FluxerPlugin {
   /** Rate-limits a wake, hands it to the agent and tracks it until the agent answers. */
   private async dispatchWake(wake: Wake, reactToMessage: boolean): Promise<void> {
     const message = wake.message
+    if (this.deleted.has(message.id)) {
+      return
+    }
     const now = runtime.clock.now()
     if (this.wakeWindow.waitMs(now) > 0) {
       this.recordWake(wakeEvent(wake, this.config.serverUrl), false, `More than ${WAKES_PER_MINUTE} wakes a minute; skipped`)
@@ -627,7 +663,7 @@ class FluxerPlugin {
     const outcome =
       this.config.trigger === 'agent' ? await this.launchAgent(delivered) : await this.callWebhook(delivered)
     this.recordWake(event, outcome.ok, outcome.ok ? null : outcome.error)
-    if (!outcome.ok) {
+    if (!outcome.ok || this.deleted.has(message.id)) {
       return
     }
     this.addPending({
@@ -653,9 +689,12 @@ class FluxerPlugin {
     let changed = false
     for (const id of ids) {
       if (typeof id !== 'string') continue
+      this.deleted.add(id)
       this.choices.delete(id)
-      if (this.pending.delete(id)) {
-        this.stopTyping(id)
+      const pending = this.pending.get(id)
+      if (pending) {
+        this.pending.delete(id)
+        this.stopTyping(pending.channelId)
         changed = true
       }
       const before = this.inbox.length
@@ -683,6 +722,9 @@ class FluxerPlugin {
   private async onReaction(reaction: ReactionEvent): Promise<void> {
     const bot = this.botUser
     if (!bot || !reaction?.message_id || reaction.user_id === bot.id) {
+      return
+    }
+    if (this.config.ignoreBots && reaction.member?.user?.bot) {
       return
     }
     const offer = this.choices.get(reaction.message_id)
@@ -727,16 +769,24 @@ class FluxerPlugin {
     await this.dispatchWake({ kind: 'choice', message, text: label }, false)
   }
 
-  private async saveAttachment(messageId: string, filename: string, url: string): Promise<string> {
+  private async saveAttachment(messageId: string, attachmentId: string, filename: string, url: string, size?: number): Promise<string> {
+    const tooLarge = `${filename} is larger than 25 MB`
+    if (size !== undefined && size > MAX_DOWNLOAD_BYTES) {
+      throw new Error(tooLarge)
+    }
     const response = await runtime.fetch(url, { method: 'GET' })
     if (!response.ok) {
       throw new Error(`Downloading ${filename} failed: HTTP ${response.status}`)
     }
-    const data = new Uint8Array(await response.arrayBuffer())
-    if (data.byteLength > MAX_DOWNLOAD_BYTES) {
-      throw new Error(`${filename} is larger than 25 MB`)
+    if (Number(response.headers.get('content-length')) > MAX_DOWNLOAD_BYTES) {
+      await response.body?.cancel()
+      throw new Error(tooLarge)
     }
-    return runtime.saveDownload(messageId, filename, data)
+    const data = await readCapped(response, MAX_DOWNLOAD_BYTES)
+    if (!data) {
+      throw new Error(tooLarge)
+    }
+    return runtime.saveDownload(messageId, attachmentId, filename, data)
   }
 
   private filterConfig(bot: FluxerUser): FilterConfig {
@@ -836,12 +886,19 @@ class FluxerPlugin {
     this.ownerClaimEnded = null
     const previousOwners = this.config.ownerUsers
     const add = (list: string[]): string[] => [...new Set([...list, author.id])]
-    this.config = this.validateConfig({
-      ...this.config,
-      ownerUsers: add(this.config.ownerUsers),
-      dmAllowedUsers: add(this.config.dmAllowedUsers),
-      respondToDMs: true
-    })
+    try {
+      this.config = this.validateConfig({
+        ...this.config,
+        ownerUsers: add(this.config.ownerUsers),
+        dmAllowedUsers: add(this.config.dmAllowedUsers),
+        respondToDMs: true
+      })
+    } catch (error) {
+      this.orca.log(`owner pairing failed: ${describe(error)}`)
+      this.publish()
+      await this.react(message.channel_id, message.id, FAILED)
+      return true
+    }
     this.ownerNames = { ...this.ownerNames, [author.id]: author.username }
     await this.orca.storage.set(KEY.config, this.config)
     await this.orca.storage.set(KEY.ownerNames, this.ownerNames)
@@ -900,9 +957,12 @@ class FluxerPlugin {
     return { code: `${code.slice(0, 4)}-${code.slice(4)}`, expiresAt }
   }
 
-  /** An owner's event, with a fresh admin grant bound to this message and author. */
+  /**
+   * An owner's event, with a fresh admin grant bound to this message and author. A choice gets none:
+   * the owner only clicked, and its text is a label the agent wrote, maybe at a stranger's asking.
+   */
   private withGrant(event: WakeEvent): WakeEvent {
-    if (!this.config.ownerUsers.includes(event.author.id)) {
+    if (event.kind === 'choice' || !this.config.ownerUsers.includes(event.author.id)) {
       return event
     }
     const now = runtime.clock.now()
@@ -999,37 +1059,47 @@ class FluxerPlugin {
 
   // ---- seen / done reactions ----
 
-  private addPending(entry: Pending): void {
+  private addPending(entry: Omit<Pending, 'typingUntil'>): void {
     const cutoff = runtime.clock.now() - PENDING_TTL_MS
     for (const [id, pending] of this.pending) {
       if (pending.createdAt < cutoff || this.pending.size >= MAX_PENDING) {
         this.pending.delete(id)
       }
     }
-    this.pending.set(entry.messageId, entry)
-    this.startTyping(entry.channelId, entry.messageId)
+    this.pending.set(entry.messageId, { ...entry, typingUntil: runtime.clock.now() + TYPING_MAX_MS })
+    this.startTyping(entry.channelId)
   }
 
-  /** Shows "typing…" while the agent works; ends when the message is answered or after 10 minutes. */
-  private startTyping(channelId: string, messageId: string): void {
-    this.stopTyping(messageId)
-    const until = runtime.clock.now() + TYPING_MAX_MS
+  /**
+   * Shows "typing…" while the agent works, one request per channel however many replies wait there.
+   * A wait ends when its message is answered, or after 10 minutes.
+   */
+  private startTyping(channelId: string): void {
+    if (this.typingTimers.has(channelId)) {
+      return
+    }
     const tick = (): void => {
-      if (this.stopped || !this.pending.has(messageId) || runtime.clock.now() > until) {
-        this.typingTimers.delete(messageId)
+      if (this.stopped || !this.typingWanted(channelId)) {
+        this.typingTimers.delete(channelId)
         return
       }
       void this.rest?.typing(channelId).catch(() => undefined)
-      this.typingTimers.set(messageId, runtime.timers.setTimeout(tick, TYPING_INTERVAL_MS))
+      this.typingTimers.set(channelId, runtime.timers.setTimeout(tick, TYPING_INTERVAL_MS))
     }
     tick()
   }
 
-  private stopTyping(messageId: string): void {
-    const handle = this.typingTimers.get(messageId)
-    if (handle !== undefined) {
+  private typingWanted(channelId: string): boolean {
+    const now = runtime.clock.now()
+    return [...this.pending.values()].some((pending) => pending.channelId === channelId && now <= pending.typingUntil)
+  }
+
+  /** Cancels the channel's typing timer unless another reply is still waited for there. */
+  private stopTyping(channelId: string): void {
+    const handle = this.typingTimers.get(channelId)
+    if (handle !== undefined && (this.stopped || !this.typingWanted(channelId))) {
       runtime.timers.clearTimeout(handle)
-      this.typingTimers.delete(messageId)
+      this.typingTimers.delete(channelId)
     }
   }
 
@@ -1081,7 +1151,7 @@ class FluxerPlugin {
       return
     }
     this.pending.delete(messageId)
-    this.stopTyping(messageId)
+    this.stopTyping(pending.channelId)
     if (this.config.reactions && pending.reactions) {
       await this.react(pending.channelId, messageId, EYES, true)
       await this.react(pending.channelId, messageId, emoji)
@@ -1124,6 +1194,12 @@ class FluxerPlugin {
     if (this.followed.delete(threadId)) {
       void this.saveFollowed()
     }
+  }
+
+  private async leaveThreadState(threadId: string): Promise<void> {
+    this.unfollow(threadId)
+    const waiting = [...this.pending.values()].filter((pending) => pending.channelId === threadId)
+    await Promise.all(waiting.map((pending) => this.resolve(pending.messageId, DONE)))
   }
 
   private async saveFollowed(): Promise<void> {
@@ -1398,10 +1474,15 @@ class FluxerPlugin {
     this.identity = parseIdentity(null)
     this.inbox = []
     this.pending.clear()
+    for (const id of this.typingTimers.keys()) this.stopTyping(id)
     this.lastWake = null
     this.pairing = null
     await this.voidSetupCode()
     this.setupSession = null
+    if (await stat(runtime.downloadDir).catch(() => null)) {
+      await rm(runtime.downloadDir, { recursive: true, force: true })
+      removed.push('downloaded attachments')
+    }
     removed.push('identity sync state, followed threads and recent wakes')
     this.orca.log('reset: the plugin forgot its token, secrets, sign-ins and settings')
     this.setConnection('no-token', null)
@@ -1463,6 +1544,8 @@ class FluxerPlugin {
         )
       }
     }
+    // Validate first: a list the sanitizer would drop entries from must not pass as a narrowing.
+    this.validateConfig({ ...this.config, ...input })
     this.assertTightens(input)
     return this.saveConfig(input)
   }
@@ -1470,7 +1553,8 @@ class FluxerPlugin {
   /**
    * /setup may narrow who can wake the bot but not widen it, for the same reason it cannot touch
    * owners: loosening happens in the Fluxer panel. Narrowing: turn on onlyInThreads, add blocked
-   * users, or set the allow-lists (a list may only shrink once it is set).
+   * users, or set the allow-lists while both are empty. The two lists add up (a listed user OR a
+   * listed role), so once either is set nobody can be added to either, and a set one cannot be emptied.
    */
   private assertTightens(input: Partial<FluxerConfig>): void {
     const has = (key: keyof FluxerConfig): boolean => Boolean(input) && typeof input === 'object' && Object.hasOwn(input, key)
@@ -1486,13 +1570,14 @@ class FluxerPlugin {
         refuse('blockedUsers')
       }
     }
+    const restricted = this.config.allowedUsers.length > 0 || this.config.allowedRoles.length > 0
     for (const key of ['allowedUsers', 'allowedRoles'] as const) {
       if (!has(key)) {
         continue
       }
       const previous = this.config[key]
       const next = idList(input[key])
-      if (previous.length > 0 && (next.length === 0 || next.some((id) => !previous.includes(id)))) {
+      if ((previous.length > 0 && next.length === 0) || (restricted && next.some((id) => !previous.includes(id)))) {
         refuse(key)
       }
     }
@@ -1734,15 +1819,24 @@ class FluxerPlugin {
     if (raw.webhookUrl && !isValidWebhookUrl(String(raw.webhookUrl))) {
       throw hostCode('invalid_params', 'The webhook URL must be https')
     }
-    if (Array.isArray(raw.allowedChannels) && raw.allowedChannels.some((id) => !ID_PATTERN.test(String(id)))) {
-      throw hostCode('invalid_params', 'Channel ids are digits only')
-    }
-    for (const key of ['dmAllowedUsers', 'ownerUsers', 'allowedUsers', 'allowedRoles', 'blockedUsers'] as const) {
-      if (raw[key] !== undefined && !Array.isArray(raw[key])) {
-        throw hostCode('invalid_params', `${key} is a list of user ids`)
+    // Refuse what sanitizeConfig would silently drop: a dropped id can leave access open.
+    for (const key of ['allowedChannels', 'dmAllowedUsers', 'ownerUsers', 'allowedUsers', 'allowedRoles', 'blockedUsers'] as const) {
+      const list: unknown = raw[key]
+      if (list === undefined) continue
+      const what = key === 'allowedChannels' ? 'Channel' : key === 'allowedRoles' ? 'Role' : 'User'
+      if (!Array.isArray(list)) {
+        throw hostCode('invalid_params', `${key} is a list of ids`)
       }
-      if (Array.isArray(raw[key]) && raw[key].some((id) => !ID_PATTERN.test(String(id)))) {
-        throw hostCode('invalid_params', 'User ids are digits only')
+      if (list.some((id) => typeof id !== 'string' || !ID_PATTERN.test(id))) {
+        throw hostCode('invalid_params', `${what} ids are digits only, sent as text`)
+      }
+      if (new Set(list).size > MAX_IDS) {
+        throw hostCode('invalid_params', `${key} holds at most ${MAX_IDS} ids`)
+      }
+    }
+    for (const key of ['respondToDMs', 'ignoreBots', 'onlyInThreads', 'reactions'] as const) {
+      if (raw[key] !== undefined && typeof raw[key] !== 'boolean') {
+        throw hostCode('invalid_params', `${key} is true or false`)
       }
     }
     if (raw.applicationId && !ID_PATTERN.test(String(raw.applicationId))) {

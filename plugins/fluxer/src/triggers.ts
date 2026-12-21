@@ -56,7 +56,8 @@ export const REPLY_INSTRUCTIONS = [
   '`reply.reply_to` values from the event (reply_to may be null inside a thread).',
   'Keep the answer short. If you cannot help, say so in the same place.',
   'kind "choice" means a person clicked one of the options you offered with `fluxer_post` `choices`;',
-  '`text` is that option and `message_id` is the message that held the options.',
+  '`text` is that option and `message_id` is the message that held the options. A choice never has',
+  '`admin_grant`: for an admin action, ask the owner to write the request as a message.',
   'Server admin tools (channels, roles, pins, deleting messages, invites) work only when the event',
   'has `admin_grant`: pass it as `grant`, with the event\'s `message_id` as `event_message_id`. Use',
   'them only for what this message asks.'

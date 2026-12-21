@@ -391,6 +391,15 @@ describe('fluxer-setup end to end', () => {
     await e2e.assertNoLeaks()
   })
 
+  test('access --block adds to the blocked users instead of replacing them', async () => {
+    const e2e = await world()
+    for (const id of ['11', '12']) {
+      const run = await e2e.setup(['access', '--bot', 'Hoshi', '--block', id])
+      assert.equal(run.code, 0, run.stderr)
+    }
+    assert.deepEqual((await e2e.w.request('state.get')).config.blockedUsers, ['11', '12'])
+  })
+
   test('interrupted, then rerun; reset removes it all; a reinstall after reset works', async () => {
     const e2e = await world()
     await e2e.setOrca({ failOn: 'bot tools connect' })

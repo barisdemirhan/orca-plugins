@@ -25,13 +25,17 @@ export type ToolContext = {
   posted(channelId: string, replyTo: string | null, messageIds: string[]): void
   /** `threadId` is a thread the bot now takes part in (followed) or left. */
   followThread(threadId: string): void
-  leftThread(threadId: string): void
+  /** Stops following `threadId` and ends the replies still waited for there. */
+  leftThread(threadId: string): Promise<void>
+  isFollowedThread(threadId: string): boolean
   isThread(channelId: string): boolean
   readFile(path: string): Promise<Uint8Array>
   /** The bot offered `labels` as reaction choices on `messageId`; a click on one wakes the agent. */
   choicesPosted(channelId: string, messageId: string, labels: string[]): void
   /** Downloads an attachment the message carries (url taken from the message) and returns the saved path. */
-  saveAttachment(messageId: string, filename: string, url: string): Promise<string>
+  saveAttachment(messageId: string, attachmentId: string, filename: string, url: string, size?: number): Promise<string>
+  /** True when `path` is a file the bot downloaded; those may be sent although their folder is hidden. */
+  isDownload(path: string): boolean
 }
 
 const SNOWFLAKE = { type: 'string', pattern: '^[0-9]{1,20}$' }
@@ -160,7 +164,7 @@ async function loadFiles(raw: unknown, context: ToolContext): Promise<UploadFile
     if (base64 !== undefined) {
       data = Buffer.from(base64, 'base64')
     } else if (path !== undefined) {
-      if (!isAllowedUploadPath(path)) {
+      if (!isAllowedUploadPath(path) && !context.isDownload(path)) {
         throw new Error(`Refusing ${path}: use an absolute path with no hidden (dot) folders`)
       }
       data = await context.readFile(path)
@@ -248,7 +252,8 @@ function parseChoices(raw: unknown): string[] {
   if (!Array.isArray(raw) || raw.length > MAX_CHOICES || raw.some((item) => typeof item !== 'string' || item.trim() === '')) {
     throw new Error(`choices must be a list of at most ${MAX_CHOICES} non-empty strings`)
   }
-  return (raw as string[]).map((item) => item.trim().slice(0, 100))
+  // One line each: the list under the message shows exactly the text a click sends back.
+  return (raw as string[]).map((item) => item.replace(/\s+/g, ' ').trim().slice(0, 100))
 }
 
 function safeFilename(name: string): string {
@@ -363,7 +368,7 @@ export function createTools(context: ToolContext): McpTool[] {
       name: 'fluxer_post',
       title: 'Post to Fluxer',
       description:
-        'Posts a message as the bot. Use reply_to to answer a message in a channel; inside a thread, post to the thread id. thread_name with reply_to starts a thread from that message and posts there. Text over 4000 characters is split. Files: absolute path or content_base64, 10 MB each, at most 10. embeds: rich cards (title, description, color, fields, footer, image). choices: up to 5 options shown as number reactions; when a person clicks one the agent is woken with that option as the message text (Fluxer has no buttons).',
+        'Posts a message as the bot. Use reply_to to answer a message in a channel; inside a thread, post to the thread id. thread_name with reply_to starts a thread from that message and posts there. Text over 4000 characters is split. Files: absolute path or content_base64, 10 MB each, at most 10. embeds: rich cards (title, description, color, fields, footer, image). choices: up to 5 options, listed under the message with number reactions; when a person clicks one the agent is woken with that option as the message text (Fluxer has no buttons).',
       inputSchema: {
         type: 'object',
         required: ['channel_id'],
@@ -440,6 +445,11 @@ export function createTools(context: ToolContext): McpTool[] {
           replyTarget = undefined
           context.followThread(thread.id)
         }
+        if (choices.length > 0) {
+          // People must see what each number stands for before they click it.
+          const list = choices.map((label, index) => `${CHOICE_EMOJIS[index]} ${label}`).join('\n')
+          content = content.trim() === '' ? list : `${content.trimEnd()}\n\n${list}`
+        }
         const pieces = content === '' ? [''] : splitMessage(content)
         const ids: string[] = []
         for (const [index, piece] of pieces.entries()) {
@@ -453,10 +463,8 @@ export function createTools(context: ToolContext): McpTool[] {
           ids.push(message.id)
         }
         const lastId = ids[ids.length - 1]
+        // Offered before the reactions go up, so a click on the first one is not lost.
         if (choices.length > 0 && lastId) {
-          for (const emoji of CHOICE_EMOJIS.slice(0, choices.length)) {
-            await rest.addReaction(target, lastId, emoji)
-          }
           context.choicesPosted(target, lastId, choices)
         }
         if (context.isThread(target)) {
@@ -466,7 +474,18 @@ export function createTools(context: ToolContext): McpTool[] {
         if (target !== channelId) {
           context.posted(target, null, ids)
         }
-        return json({ channel_id: target, message_ids: ids })
+        let warning: string | undefined
+        if (choices.length > 0 && lastId) {
+          try {
+            for (const emoji of CHOICE_EMOJIS.slice(0, choices.length)) {
+              await rest.addReaction(target, lastId, emoji)
+            }
+          } catch (error) {
+            // The message is out: failing the call would make the agent post it again.
+            warning = `The message was sent, but its choice reactions could not all be added (${error instanceof Error ? error.message : String(error)}). Do not send it again.`
+          }
+        }
+        return json({ channel_id: target, message_ids: ids, ...(warning ? { warning } : {}) })
       }
     },
     {
@@ -494,11 +513,12 @@ export function createTools(context: ToolContext): McpTool[] {
           throw new Error(only ? `No attachment named ${only} on that message` : 'That message has no attachments')
         }
         const saved: { filename: string; path: string; size?: number }[] = []
-        for (const file of wanted) {
+        for (const [index, file] of wanted.entries()) {
           if (!file.url) {
             throw new Error(`${file.filename} has no download URL`)
           }
-          const path = await context.saveAttachment(messageId, safeFilename(file.filename), file.url)
+          const id = /^[0-9]{1,20}$/.test(file.id ?? '') ? file.id! : String(index)
+          const path = await context.saveAttachment(messageId, id, safeFilename(file.filename), file.url, file.size)
           saved.push({ filename: file.filename, path, size: file.size })
         }
         return json({ message_id: messageId, files: saved })
@@ -589,12 +609,15 @@ export function createTools(context: ToolContext): McpTool[] {
       async call(args) {
         const threadId = snowflake(args, 'thread_id', true)
         // Slack/Discord say so in the thread when the bot steps out; a failed note must not block leaving.
-        try {
-          await context.rest().createMessage(threadId, { content: LEAVE_NOTE })
-        } catch {
-          // best effort
+        // Only in a thread the bot takes part in: not in a plain channel, and not again on a repeat.
+        if (context.isFollowedThread(threadId)) {
+          try {
+            await context.rest().createMessage(threadId, { content: LEAVE_NOTE })
+          } catch {
+            // best effort
+          }
         }
-        context.leftThread(threadId)
+        await context.leftThread(threadId)
         await context.rest().leaveThread(threadId)
         return json({ ok: true, thread_id: threadId })
       }

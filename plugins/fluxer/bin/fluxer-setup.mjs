@@ -47,8 +47,8 @@ Options:
   --in-threads <on|off> access: wake only inside threads (off: anywhere the bot may listen)
   --users <ids|none>    access: only these users (and owners) may ask in channels
   --roles <ids|none>    access: only members with these role ids may ask in channels
-  --block <ids|none>    access: these users never wake the bot, in channels or DMs
-                        (this command can narrow access; widening is done in the Fluxer panel in Orca)
+  --block <ids>         access: add users who never wake the bot, in channels or DMs
+                        (this command can only narrow these three; widening is done in the Fluxer panel in Orca)
   --no-wait             print the owner code and exit instead of waiting for the DM
 
 Secrets are typed hidden, or read from FLUXER_BOT_TOKEN, FLUXER_WEBHOOK_URL and
@@ -780,12 +780,16 @@ async function access(ctx, options) {
   if (options.users !== undefined) patch.allowedUsers = idsOption('--users', options.users)
   if (options.roles !== undefined) patch.allowedRoles = idsOption('--roles', options.roles)
   if (options.block !== undefined) patch.blockedUsers = idsOption('--block', options.block)
-  let state
+  let state = await ctx.setup.call('state.get')
+  // An older plugin drops fields it does not know and still answers "saved".
+  if (['onlyInThreads', 'allowedUsers', 'allowedRoles', 'blockedUsers'].some((key) => state.config[key] === undefined)) {
+    throw new SetupError('The Fluxer plugin on this Orca is older than this command and has no access settings. Update the plugin, then run this again. Nothing was changed.')
+  }
+  // --block adds to the list; removing someone is the panel's job.
+  if (patch.blockedUsers?.length) patch.blockedUsers = [...new Set([...state.config.blockedUsers, ...patch.blockedUsers])]
   if (Object.keys(patch).length > 0) {
     state = await ctx.setup.call('config.save', patch)
     done('saved')
-  } else {
-    state = await ctx.setup.call('state.get')
   }
   const list = (ids) => (ids.length ? ids.join(', ') : 'none')
   const c = state.config
